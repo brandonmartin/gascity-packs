@@ -481,6 +481,49 @@ def test_named_adapter_only_and_rejection(monkeypatch, tmp_path, capsys):
     assert "failure_kind=permanent" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(("via", "receipt"), [
+    ("gc", {"Receipt": {"Delivered": False, "FailureKind": "auth",
+                         "FileID": "F123"}}),
+    ("adapter", {"delivered": False, "failure_kind": "auth",
+                  "file_id": "F123"}),
+])
+def test_bound_upload_non_delivery_exits_nonzero(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    via: str,
+    receipt: dict[str, Any],
+) -> None:
+    upload, common = _import_modules()
+    monkeypatch.setattr(common, "look_up_binding", lambda _sid: _fake_binding())
+    calls: list[str] = []
+
+    def request(method: str, url: str, body: dict[str, Any] | None = None,
+                **kwargs: Any) -> dict[str, Any]:
+        assert method == "POST"
+        calls.append(url)
+        if via == "gc":
+            assert url.endswith("/extmsg/outbound-file")
+        else:
+            assert url.endswith("/publish-file")
+        return receipt
+
+    monkeypatch.setattr(common, "_request", request)
+    argv = ["--file", str(_make_file(tmp_path)), "--session", "gc-test-session"]
+    if via == "adapter":
+        argv += ["--via", "adapter"]
+
+    assert upload.main(argv) == 1
+    assert len(calls) == 1
+    captured = capsys.readouterr()
+    assert captured.err == (
+        "slack upload failed: delivered=false failure_kind=auth\n"
+    )
+    output = json.loads(captured.out)
+    assert output["via"] == via
+    assert output["result"] == receipt
+
+
 @pytest.mark.parametrize("flags", [["--conversation-id", " "],
                                     ["--conversation-id", "CNEW", "--thread-current"],
                                     ["--via", "auto"], ["--kind", "dm"]])

@@ -197,12 +197,11 @@ def main(argv: list[str]) -> int:
         **_share_details(result, via, conv["conversation_id"], thread_ts),
         "result": result,
     }, indent=2))
-    if named:
-        delivered, failure = common.interpret_publish_receipt(result)
-        if not delivered:
-            print(f"slack upload failed: delivered=false failure_kind={failure or 'unknown'}",
-                  file=sys.stderr)
-            return 1
+    delivered, failure = common.interpret_publish_receipt(result)
+    if not delivered:
+        print(f"slack upload failed: delivered=false failure_kind={failure or 'unknown'}",
+              file=sys.stderr)
+        return 1
     return 0
 
 

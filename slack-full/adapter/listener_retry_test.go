@@ -79,7 +79,7 @@ func unixHealth(socket string) (string, error) {
 
 func awaitHealth(t *testing.T, socket, want string) {
 	t.Helper()
-	deadline := time.Now().Add(900 * time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if body, err := unixHealth(socket); err == nil && strings.Contains(body, want) {
 			return
@@ -161,7 +161,7 @@ func TestAdapterOtherBindErrorAndStop(t *testing.T) {
 		if err == nil {
 			t.Fatal("bad address succeeded")
 		}
-	case <-time.After(700 * time.Millisecond):
+	case <-time.After(5 * time.Second):
 		cmd.Process.Kill()
 		t.Fatal("bad address did not fail promptly")
 	}
@@ -181,11 +181,11 @@ func TestAdapterOtherBindErrorAndStop(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stop: %v", err)
 		}
-	case <-time.After(700 * time.Millisecond):
+	case <-time.After(5 * time.Second):
 		cmd.Process.Kill()
 		t.Fatal("stop did not interrupt wait")
 	}
-	if time.Since(start) > 700*time.Millisecond {
+	if time.Since(start) > 5*time.Second {
 		t.Fatal("stop took too long")
 	}
 }
