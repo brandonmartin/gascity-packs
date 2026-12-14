@@ -1168,7 +1168,9 @@ type slackMessageEvent struct {
 	Metadata   json.RawMessage `json:"metadata,omitempty"`
 }
 
-func main() {
+func main() { run(listenerWaitLimit) }
+
+func run(waitLimit time.Duration) {
 	cfg, err := loadConfig()
 	if err != nil {
 		log.Fatalf("config: %v", err)
@@ -1439,25 +1441,29 @@ func main() {
 		}()
 	}
 
+	// Bind both listeners before serving either health endpoint. The shared
+	// retry budget leaves room inside gc's five-second readiness deadline.
+	stopCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	publicListener, internalListener, err := bindAdapterListeners(stopCtx, cfg.publicListen, cfg.internalListen, cfg.serviceSocket, waitLimit, listenerRetryInterval)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			log.Print("shutting down while waiting for listener")
+			return
+		}
+		log.Fatalf("listener startup: %v", err)
+	}
+	defer publicListener.Close()
+	defer internalListener.Close()
+
 	errCh := make(chan error, 2)
 	go func() {
 		log.Printf("public listener serving on %s (Slack events)", cfg.publicListen)
-		errCh <- publicSrv.ListenAndServe()
+		errCh <- publicSrv.Serve(publicListener)
 	}()
 	go func() {
-		if cfg.serviceSocket != "" {
-			log.Printf("internal listener serving on UDS %s (gc proxy_process)", cfg.serviceSocket)
-			lis, err := listenUDS(cfg.serviceSocket)
-			if err != nil {
-				errCh <- fmt.Errorf("listen unix %s: %w", cfg.serviceSocket, err)
-				return
-			}
-			errCh <- internalSrv.Serve(lis)
-		} else {
-			internalSrv.Addr = cfg.internalListen
-			log.Printf("internal listener serving on %s (gc publish only)", cfg.internalListen)
-			errCh <- internalSrv.ListenAndServe()
-		}
+		log.Printf("internal listener serving on %s (gc publish only)", internalListener.Addr())
+		errCh <- internalSrv.Serve(internalListener)
 	}()
 
 	// SIGHUP-driven reload of the four CLI-written registry files
@@ -1480,13 +1486,13 @@ func main() {
 		companyGW.reloadOnSIGHUP()
 	})
 
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	var listenerErr error
 	select {
-	case <-stop:
+	case <-stopCtx.Done():
 		log.Println("shutting down (signal)")
 	case err := <-errCh:
 		if !errors.Is(err, http.ErrServerClosed) {
+			listenerErr = err
 			log.Printf("listener error: %v", err)
 		}
 	}
@@ -1494,6 +1500,9 @@ func main() {
 	defer cancel()
 	_ = publicSrv.Shutdown(ctx)
 	_ = internalSrv.Shutdown(ctx)
+	if listenerErr != nil {
+		os.Exit(1)
+	}
 }
 
 // listenUDS binds a Unix domain socket at path, removing any stale entry
