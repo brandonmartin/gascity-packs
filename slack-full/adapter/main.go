@@ -218,6 +218,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -1375,7 +1376,15 @@ func run(waitLimit time.Duration) {
 		internalMux.HandleFunc("/internal/company/redrive", cfg.companyGateway.handleCompanyRedrive)
 		internalMux.HandleFunc("/internal/company/redact", cfg.companyGateway.handleCompanyRedact)
 	}
-	internalMux.HandleFunc("/healthz", handleHealthz)
+	var publicBound atomic.Bool
+	internalMux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		handleHealthz(w, r)
+		if publicBound.Load() {
+			_, _ = io.WriteString(w, "public_listener=bound\n")
+		} else {
+			_, _ = io.WriteString(w, "public_listener=waiting\n")
+		}
+	})
 
 	publicSrv := &http.Server{
 		Addr:              cfg.publicListen,
@@ -1441,29 +1450,41 @@ func run(waitLimit time.Duration) {
 		}()
 	}
 
-	// Bind both listeners before serving either health endpoint. The shared
-	// retry budget leaves room inside gc's five-second readiness deadline.
+	// gc must be able to probe the replacement's internal socket while
+	// the previous instance still owns the public port.
 	stopCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
-	publicListener, internalListener, err := bindAdapterListeners(stopCtx, cfg.publicListen, cfg.internalListen, cfg.serviceSocket, waitLimit, listenerRetryInterval)
+	internalListener, err := bindInternalListener(stopCtx, cfg.internalListen, cfg.serviceSocket, waitLimit, listenerRetryInterval)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
-			log.Print("shutting down while waiting for listener")
+			log.Print("shutting down while waiting for internal listener")
 			return
 		}
-		log.Fatalf("listener startup: %v", err)
+		log.Fatalf("internal listener startup: %v", err)
 	}
-	defer publicListener.Close()
 	defer internalListener.Close()
 
 	errCh := make(chan error, 2)
 	go func() {
-		log.Printf("public listener serving on %s (Slack events)", cfg.publicListen)
-		errCh <- publicSrv.Serve(publicListener)
-	}()
-	go func() {
 		log.Printf("internal listener serving on %s (gc publish only)", internalListener.Addr())
 		errCh <- internalSrv.Serve(internalListener)
+	}()
+	go func() {
+		ctx, cancel := context.WithTimeout(stopCtx, waitLimit)
+		defer cancel()
+		listener, err := listenTCPWithRetry(ctx, cfg.publicListen, listenerRetryInterval)
+		if err != nil {
+			errCh <- fmt.Errorf("public listener: %w", err)
+			return
+		}
+		defer listener.Close()
+		if stopCtx.Err() != nil {
+			errCh <- stopCtx.Err()
+			return
+		}
+		publicBound.Store(true)
+		log.Printf("public listener serving on %s (Slack events)", cfg.publicListen)
+		errCh <- publicSrv.Serve(listener)
 	}()
 
 	// SIGHUP-driven reload of the four CLI-written registry files
@@ -1491,7 +1512,7 @@ func run(waitLimit time.Duration) {
 	case <-stopCtx.Done():
 		log.Println("shutting down (signal)")
 	case err := <-errCh:
-		if !errors.Is(err, http.ErrServerClosed) {
+		if !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, context.Canceled) {
 			listenerErr = err
 			log.Printf("listener error: %v", err)
 		}

@@ -10,36 +10,20 @@ import (
 	"time"
 )
 
-// gc's proxy_process readiness deadline is five seconds from process spawn.
-// Both TCP binds share this budget, leaving time for startup and health checks.
+// gc allows five seconds for internal health. Public binding continues
+// after internal readiness so reload can release the previous public port.
 const (
-	listenerWaitLimit     = 3 * time.Second
+	listenerWaitLimit     = 30 * time.Second
 	listenerRetryInterval = 100 * time.Millisecond
 )
 
-func bindAdapterListeners(ctx context.Context, public, internal, socket string, limit, interval time.Duration) (net.Listener, net.Listener, error) {
+func bindInternalListener(ctx context.Context, address, socket string, limit, interval time.Duration) (net.Listener, error) {
+	if socket != "" {
+		return listenUDS(socket)
+	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	pub, err := listenTCPWithRetry(ctx, public, interval)
-	if err != nil {
-		return nil, nil, fmt.Errorf("public listener: %w", err)
-	}
-	var priv net.Listener
-	if socket != "" {
-		priv, err = listenUDS(socket)
-	} else {
-		priv, err = listenTCPWithRetry(ctx, internal, interval)
-	}
-	if err != nil {
-		_ = pub.Close()
-		return nil, nil, fmt.Errorf("internal listener: %w", err)
-	}
-	if err := ctx.Err(); err != nil {
-		_ = pub.Close()
-		_ = priv.Close()
-		return nil, nil, err
-	}
-	return pub, priv, nil
+	return listenTCPWithRetry(ctx, address, interval)
 }
 
 func listenTCPWithRetry(ctx context.Context, address string, interval time.Duration) (net.Listener, error) {
@@ -57,9 +41,6 @@ func listenTCPWithRetry(ctx context.Context, address string, interval time.Durat
 		}
 		listener, err := config.Listen(ctx, "tcp", address)
 		if err == nil {
-			if waiting {
-				log.Printf("listener %s wait ended: bound", address)
-			}
 			return listener, nil
 		}
 		if !errors.Is(err, syscall.EADDRINUSE) {

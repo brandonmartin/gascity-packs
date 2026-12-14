@@ -3,138 +3,210 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
 
-func occupied(t *testing.T) net.Listener {
+func TestAdapterProcessHelper(t *testing.T) {
+	if os.Getenv("TEST_ADAPTER_CHILD") != "1" {
+		return
+	}
+	run(1200 * time.Millisecond)
+	os.Exit(0)
+}
+
+func startAdapter(t *testing.T, addr string) (*exec.Cmd, string, <-chan error) {
+	t.Helper()
+	dir := t.TempDir()
+	socket := filepath.Join(dir, "adapter.sock")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAdapterProcessHelper$")
+	cmd.Env = []string{
+		"TEST_ADAPTER_CHILD=1", "GORACE=atexit_sleep_ms=0", "LISTEN_PUBLIC=" + addr, "GC_SERVICE_SOCKET=" + socket,
+		"REGISTER_ON_START=false", "GC_SERVICE_URL_PREFIX=/v0/city/test/svc/slack", "GC_CITY_NAME=test", "GC_CITY_PATH=" + dir,
+		"GC_API_BASE_URL=http://127.0.0.1:1", "SLACK_WORKSPACE_ID=TTEST", "SLACK_BOT_TOKEN=test-token",
+		"IDENTITY_STORE_PATH=" + filepath.Join(dir, "identities.json"), "HANDLE_ALIAS_STORE_PATH=" + filepath.Join(dir, "aliases.json"),
+		"INBOUND_FILE_STORE=" + filepath.Join(dir, "inbound"),
+	}
+	logFile, err := os.Create(filepath.Join(dir, "adapter.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { logFile.Close() })
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() { done <- cmd.Wait(); close(exited) }()
+	t.Cleanup(func() {
+		select {
+		case <-exited:
+		default:
+			cmd.Process.Kill()
+			<-exited
+		}
+	})
+	return cmd, socket, done
+}
+
+func unixHealth(socket string) (string, error) {
+	client := &http.Client{Timeout: 100 * time.Millisecond, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}}
+	defer client.CloseIdleConnections()
+	resp, err := client.Get("http://local/healthz")
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("health status %d", resp.StatusCode)
+	}
+	return string(b), err
+}
+
+func awaitHealth(t *testing.T, socket, want string) {
+	t.Helper()
+	deadline := time.Now().Add(900 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if body, err := unixHealth(socket); err == nil && strings.Contains(body, want) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	body, err := unixHealth(socket)
+	logBytes, _ := os.ReadFile(filepath.Join(filepath.Dir(socket), "adapter.log"))
+	t.Fatalf("health missing %q: %q %v; log: %s", want, body, err, logBytes)
+}
+
+func unusedAddress(t *testing.T) string {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { l.Close() })
-	return l
+	a := l.Addr().String()
+	l.Close()
+	return a
 }
 
-func TestBindWaitThenServeAndHealth(t *testing.T) {
-	busy := occupied(t)
-	address := busy.Addr().String()
-	publicReservation := occupied(t)
-	publicAddress := publicReservation.Addr().String()
-	publicReservation.Close()
-	type result struct {
-		pub, priv net.Listener
-		err       error
+func TestAdapterReloadOverlap(t *testing.T) {
+	address := unusedAddress(t)
+	old, oldSocket, oldDone := startAdapter(t, address)
+	awaitHealth(t, oldSocket, "public_listener=bound")
+	_, newSocket, newDone := startAdapter(t, address)
+	awaitHealth(t, newSocket, "public_listener=waiting")
+	if err := old.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
 	}
-	ready := make(chan result, 1)
-	go func() {
-		pub, priv, err := bindAdapterListeners(context.Background(), publicAddress, address, "", time.Second, 5*time.Millisecond)
-		ready <- result{pub, priv, err}
-	}()
-	select {
-	case r := <-ready:
-		t.Fatalf("started before port released: %+v", r)
-	case <-time.After(40 * time.Millisecond):
+	if err := <-oldDone; err != nil {
+		t.Fatalf("old stop: %v", err)
 	}
-	client := &http.Client{Timeout: 30 * time.Millisecond}
-	if resp, err := client.Get("http://" + publicAddress + "/healthz"); err == nil {
-		resp.Body.Close()
-		t.Fatalf("public health answered before internal bind: %d", resp.StatusCode)
-	}
-	busy.Close()
-	r := <-ready
-	if r.err != nil {
-		t.Fatal(r.err)
-	}
-	defer r.pub.Close()
-	defer r.priv.Close()
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", handleHealthz)
-	srv := &http.Server{Handler: mux}
-	go srv.Serve(r.priv)
-	defer srv.Close()
-	resp, err := http.Get("http://" + r.priv.Addr().String() + "/healthz")
+	awaitHealth(t, newSocket, "public_listener=bound")
+	resp, err := http.Post("http://"+address+"/slack/events", "application/json", strings.NewReader("{}"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("health status %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("Slack events status %d", resp.StatusCode)
+	}
+	select {
+	case err := <-newDone:
+		t.Fatalf("new process exited: %v", err)
+	default:
 	}
 }
 
-func TestBindTimeoutAndFatalExit(t *testing.T) {
-	if addr := os.Getenv("TEST_BUSY_ADDRESS"); addr != "" {
-		run(100 * time.Millisecond)
-		os.Exit(0)
+func TestAdapterPublicWaitTimeout(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	busy := occupied(t)
-	cmd := exec.Command(os.Args[0], "-test.run=^TestBindTimeoutAndFatalExit$")
-	dir := t.TempDir()
-	cmd.Env = []string{
-		"TEST_BUSY_ADDRESS=" + busy.Addr().String(), "LISTEN_PUBLIC=" + busy.Addr().String(),
-		"LISTEN_INTERNAL=127.0.0.1:0", "REGISTER_ON_START=false", "GC_CITY_NAME=test",
-		"GC_CITY_PATH=" + dir, "GC_API_BASE_URL=http://127.0.0.1:1", "SLACK_WORKSPACE_ID=TTEST",
-		"SLACK_BOT_TOKEN=test-token", "IDENTITY_STORE_PATH=" + dir + "/identities.json",
-		"HANDLE_ALIAS_STORE_PATH=" + dir + "/aliases.json", "INBOUND_FILE_STORE=" + dir + "/inbound",
-	}
-	start := time.Now()
-	out, err := cmd.CombinedOutput()
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() == 0 || !strings.Contains(string(out), "still in use after wait") {
-		t.Fatalf("exit=%v output=%s", err, out)
-	}
-	if time.Since(start) > 2*time.Second {
-		t.Fatal("timeout took too long")
+	defer busy.Close()
+	cmd, socket, done := startAdapter(t, busy.Addr().String())
+	awaitHealth(t, socket, "public_listener=waiting")
+	select {
+	case err := <-done:
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() == 0 {
+			t.Fatalf("expected nonzero exit: %v", err)
+		}
+		b, e := os.ReadFile(filepath.Join(filepath.Dir(socket), "adapter.log"))
+		if e != nil || !strings.Contains(string(b), "still in use after wait") {
+			t.Fatalf("missing error: %s %v", b, e)
+		}
+	case <-time.After(3 * time.Second):
+		cmd.Process.Kill()
+		t.Fatal("wait did not expire")
 	}
 }
 
-func TestBindOtherErrorAndCancellation(t *testing.T) {
-	start := time.Now()
-	_, _, err := bindAdapterListeners(context.Background(), "127.0.0.1:notaport", "127.0.0.1:0", "", time.Second, 5*time.Millisecond)
-	if err == nil || errors.Is(err, syscall.EADDRINUSE) || time.Since(start) > 500*time.Millisecond {
-		t.Fatalf("non-busy error was not immediate: %v", err)
+func TestAdapterOtherBindErrorAndStop(t *testing.T) {
+	cmd, socket, done := startAdapter(t, "127.0.0.1:notaport")
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("bad address succeeded")
+		}
+	case <-time.After(700 * time.Millisecond):
+		cmd.Process.Kill()
+		t.Fatal("bad address did not fail promptly")
 	}
-	busy := occupied(t)
-	ctx, cancel := context.WithCancel(context.Background())
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	cmd, socket, done = startAdapter(t, busy.Addr().String())
+	awaitHealth(t, socket, "public_listener=waiting")
+	start := time.Now()
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+	case <-time.After(700 * time.Millisecond):
+		cmd.Process.Kill()
+		t.Fatal("stop did not interrupt wait")
+	}
+	if time.Since(start) > 700*time.Millisecond {
+		t.Fatal("stop took too long")
+	}
+}
+
+func TestInternalTCPRetry(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := busy.Addr().String()
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := bindAdapterListeners(ctx, busy.Addr().String(), "127.0.0.1:0", "", time.Second, 5*time.Millisecond)
-		done <- err
+		l, e := bindInternalListener(context.Background(), addr, "", time.Second, 5*time.Millisecond)
+		if e == nil {
+			l.Close()
+		}
+		done <- e
 	}()
 	time.Sleep(30 * time.Millisecond)
-	start = time.Now()
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) || time.Since(start) > 500*time.Millisecond {
-		t.Fatalf("cancel: %v", err)
-	}
-}
-
-func TestShutdownReleasesPublicListener(t *testing.T) {
-	l := occupied(t)
-	address := l.Addr().String()
-	srv := &http.Server{Handler: http.NewServeMux()}
-	go srv.Serve(l)
-	resp, err := http.Get("http://" + address + "/")
-	if err != nil {
+	busy.Close()
+	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
-	if err := srv.Shutdown(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	replacement, err := net.Listen("tcp", address)
-	if err != nil {
-		t.Fatalf("port still held after shutdown: %v", err)
-	}
-	replacement.Close()
 }
