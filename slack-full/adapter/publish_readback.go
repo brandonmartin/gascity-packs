@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -85,8 +86,12 @@ type slackReadbackTarget struct {
 }
 
 type slackReadbackMessage struct {
-	TS   string `json:"ts"`
-	Text string `json:"text"`
+	TS       string `json:"ts"`
+	Text     string `json:"text"`
+	ThreadTS string `json:"thread_ts"`
+	Files    []struct {
+		ID string `json:"id"`
+	} `json:"files"`
 }
 
 type slackReadbackResponse struct {
@@ -321,33 +326,42 @@ func slackReadbackTextMatches(expected, stored string) bool {
 // that first empty read as "confirmed absent" would be a false negative on the
 // delivery-evidence contract, and the caller's response to it is to post again.
 func readBackPublishedMessage(client *http.Client, token string, target slackReadbackTarget) error {
-	attempts := slackReadbackTimings.attempts
-	if attempts < 1 {
-		attempts = 1
+	request, err := newSlackReadbackRequest(token, target.channel, target.messageTS, target.threadTS)
+	if err != nil {
+		return readbackFailure(slackReadbackUnavailable, false, "build Slack readback: %w", err)
 	}
-	var err error
-	for attempt := 1; ; attempt++ {
-		err = readBackPublishedMessageOnce(client, token, target)
-		if err == nil {
-			return nil
+	return readSlackMessages(client, request, func(messages []slackReadbackMessage) error {
+		for _, message := range messages {
+			if message.TS != target.messageTS {
+				continue
+			}
+			return matchReadbackMessage(message, target)
 		}
-		if attempt >= attempts || !slackReadbackIsRetryable(err) {
-			return err
-		}
-		time.Sleep(slackReadbackTimings.delay)
-	}
+		return readbackFailure(slackReadbackUnconfirmed, true,
+			"Slack message %s not present in channel %s readback", target.messageTS, target.channel)
+	})
 }
 
-func readBackPublishedMessageOnce(client *http.Client, token string, target slackReadbackTarget) error {
+// Both chat posts and file shares can take a few reads to appear. Each GET
+// has its own client timeout and the request context bounds the entire loop.
+func readSlackMessages(client *http.Client, request *http.Request, match func([]slackReadbackMessage) error) error {
 	if client == nil {
 		client = http.DefaultClient
 	}
-	request, err := newSlackReadbackRequest(token, target.channel, target.messageTS, target.threadTS)
-	if err != nil {
-		// A malformed request is this process's own fault and re-issuing it
-		// produces the same error, so it is not retryable.
-		return readbackFailure(slackReadbackUnavailable, false, "build Slack readback: %w", err)
+	for attempt := 1; ; attempt++ {
+		err := readSlackMessagesOnce(client, request, match)
+		if attempt >= slackReadbackTimings.attempts || !slackReadbackIsRetryable(err) {
+			return err
+		}
+		select {
+		case <-request.Context().Done():
+			return request.Context().Err()
+		case <-time.After(slackReadbackTimings.delay):
+		}
 	}
+}
+
+func readSlackMessagesOnce(client *http.Client, request *http.Request, match func([]slackReadbackMessage) error) error {
 	response, err := client.Do(request)
 	if err != nil {
 		return readbackFailure(slackReadbackUnavailable, true, "Slack readback request: %w", err)
@@ -381,14 +395,45 @@ func readBackPublishedMessageOnce(client *http.Client, token string, target slac
 		}
 		return readbackFailure(slackReadbackUnavailable, true, "Slack readback rejected: %s", result.Error)
 	}
-	for _, message := range result.Messages {
-		if message.TS != target.messageTS {
-			continue
-		}
-		return matchReadbackMessage(message, target)
+	return match(result.Messages)
+}
+
+var slackMessageTS = regexp.MustCompile(`^[0-9]+[.][0-9]+$`)
+
+// Slack assigns the file ID before the upload, but only a message containing
+// that ID in the requested conversation proves the message timestamp. A
+// matching comment, marker, or the parent returned by replies is insufficient.
+func readBackFile(ctx context.Context, token, channel, thread, fileID string, oldest int64) (string, error) {
+	query := url.Values{"channel": {channel}, "oldest": {fmt.Sprint(oldest)}, "limit": {"100"}}
+	method := "conversations.history"
+	if thread != "" {
+		method = "conversations.replies"
+		query.Set("ts", thread)
 	}
-	return readbackFailure(slackReadbackUnconfirmed, true,
-		"Slack message %s not present in channel %s readback", target.messageTS, target.channel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, slackAPIBase+"/"+method+"?"+query.Encode(), nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	var ts string
+	err = readSlackMessages(slackReadbackHTTPClient, req, func(messages []slackReadbackMessage) error {
+		for _, msg := range messages {
+			if !slackMessageTS.MatchString(msg.TS) || msg.TS == thread {
+				continue
+			}
+			if msg.ThreadTS != "" && msg.ThreadTS != thread && !(thread == "" && msg.ThreadTS == msg.TS) {
+				continue
+			}
+			for _, file := range msg.Files {
+				if file.ID == fileID && fileID != "" {
+					ts = msg.TS
+					return nil
+				}
+			}
+		}
+		return readbackFailure(slackReadbackUnconfirmed, true, "file share not visible")
+	})
+	return ts, err
 }
 
 // matchReadbackMessage decides whether the message Slack stored at this ts is

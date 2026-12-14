@@ -1,24 +1,13 @@
 #!/usr/bin/env python3
-"""Upload a file to a session's bound Slack channel.
+"""Upload a file to a named Slack channel or the session's binding.
 
-Two routing paths are supported, mirroring ``slack_chat_reply_current``:
-
-* **gc-routed (default)** — POST to gc's
-  ``/v0/city/{city}/extmsg/outbound-file``. gc records the upload in the
-  conversation transcript, fans out a peer notification to other
-  sessions bound to the same room, and emits an ``extmsg.outbound``
-  event. This is the production path because it keeps the multi-session
-  coordination story consistent between text and files.
-
-* **adapter-direct (``--via adapter``)** — POST straight to the local
-  adapter's ``/publish-file``. Bypasses gc entirely; no transcript, no
-  peer fanout. Kept as a fast path for adapter-only smoke tests and
-  diagnostics — when the gc API is down or you're testing the adapter
-  in isolation.
+Bound uploads use gc by default. Named channels use the same gc-first
+routing as publish-to-channel. Only a pre-post refusal permits fallback
+to the adapter, where there is no transcript or peer fanout.
 
 Either path delegates to the adapter (``adapter/``, pack-relative),
 which handles Slack's three-step files-upload-v2 protocol
-(``files.getUploadURLExternal`` → ``PUT`` bytes →
+(``files.getUploadURLExternal`` → ``POST`` bytes →
 ``files.completeUploadExternal``).
 
 The bot token must hold the ``files:write`` scope. Without it, the
@@ -39,6 +28,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import sys
 
 import slack_intake_common as common
@@ -61,15 +51,36 @@ def _resolve_conversation(session_id: str) -> dict[str, str]:
     }
 
 
+def _share_details(result: dict, via: str, channel: str, thread_ts: str) -> dict:
+    """Keep the original result and expose one shape across both transports."""
+    delivered, _ = common.interpret_publish_receipt(result)
+    if not delivered:
+        return {}
+    receipt = result.get("Receipt") or result.get("receipt") or result
+    file_id = receipt.get("FileID") or receipt.get("file_id")
+    if not file_id:
+        return {}
+    details = {"file_id": file_id, "status": "accepted, not confirmed"}
+    if via == "gc" and not (receipt.get("MessageID") or receipt.get("message_id")):
+        receipt = common.lookup_upload_receipt(file_id, channel, thread_ts)
+    ts = receipt.get("MessageID") or receipt.get("message_id")
+    if (receipt.get("status", "confirmed") == "confirmed" and isinstance(ts, str)
+            and re.fullmatch(r"[0-9]+[.][0-9]+", ts) and ts != thread_ts):
+        details.update(message_ts=ts, status="confirmed")
+    if receipt.get("reference_marker"):
+        details["reference_marker"] = receipt["reference_marker"]
+    return details
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        description="Upload a file to a session's bound Slack channel "
+        description="Upload a file to a named or bound Slack channel "
                     "via the local adapter (files-upload-v2)",
     )
     parser.add_argument("--file", dest="file_path", required=True,
                         help="Path to the local file to upload.")
     parser.add_argument("--session", default="",
-                        help="Session id whose binding to upload into. "
+                        help="Session to credit for this upload. "
                              "Defaults to the current session ($GC_SESSION_ID).")
     parser.add_argument("--filename", default="",
                         help="Override the displayed filename. Defaults to "
@@ -89,21 +100,25 @@ def main(argv: list[str]) -> int:
                              "reply-current`). Mutually exclusive with "
                              "--thread-ts.")
     parser.add_argument("--idempotency-key", default="",
-                        help="Caller-supplied idempotency key for retries.")
+                        help="Use a unique key per upload. Check Slack before "
+                             "retrying after 2 minutes or an adapter restart.")
     parser.add_argument(
         "--raw", action="store_true",
         help=("Send --initial-comment verbatim, skipping the accidental-"
               "mrkdwn guard (by default, tildes that would pair into "
               "unintended Slack strikethrough are neutralized; deliberate "
               "~word~ wrapping and code spans always pass through)."))
-    parser.add_argument("--via", choices=("gc", "adapter"), default="gc",
-                        help="Routing path. 'gc' (default) records the upload "
-                             "in the transcript and fans out to peer sessions; "
-                             "'adapter' bypasses gc for diagnostics only.")
+    common.add_channel_routing(parser, required=False)
     args = parser.parse_args(argv)
 
     if args.thread_ts and args.thread_current:
         raise SystemExit("pass --thread-ts OR --thread-current, not both")
+
+    named = args.conversation_id is not None
+    if named and args.thread_current:
+        raise SystemExit("use --thread-ts with --conversation-id, not --thread-current")
+    if not named and (args.kind or args.via == "auto"):
+        raise SystemExit("--kind and --via auto require --conversation-id")
 
     file_path = pathlib.Path(args.file_path).expanduser().resolve()
     if not file_path.exists():
@@ -118,7 +133,10 @@ def main(argv: list[str]) -> int:
         except common.GCAPIError as exc:
             raise SystemExit(str(exc)) from exc
 
-    conv = _resolve_conversation(session_id)
+    if named:
+        conv = common.named_conversation(args.conversation_id, args.kind)
+    else:
+        conv = _resolve_conversation(session_id)
     if not conv.get("conversation_id"):
         raise SystemExit(
             f"session {session_id!r} binding has no conversation_id "
@@ -144,36 +162,30 @@ def main(argv: list[str]) -> int:
         # inbound still anchors at its own ts.
         thread_ts = thread_root or mid
 
-    try:
-        if args.via == "adapter":
-            result = common.upload_via_adapter(
-                session_id=session_id,
-                conversation_id=conv["conversation_id"],
-                kind=conv["kind"],
-                file_path=str(file_path),
-                filename=args.filename,
-                initial_comment=initial_comment,
-                thread_ts=thread_ts,
-                title=args.title,
-                idempotency_key=args.idempotency_key,
-            )
-        else:
-            result = common.upload_via_gc_outbound_file(
-                session_id=session_id,
-                scope_id=conv["scope_id"],
-                provider=conv["provider"],
-                account_id=conv["account_id"],
-                conversation_id=conv["conversation_id"],
-                kind=conv["kind"],
-                file_path=str(file_path),
-                filename=args.filename,
-                initial_comment=initial_comment,
-                thread_ts=thread_ts,
-                title=args.title,
-                idempotency_key=args.idempotency_key,
-            )
-    except (common.AdapterError, common.GCAPIError) as exc:
-        raise SystemExit(str(exc)) from exc
+    def via_gc() -> dict:
+        return common.upload_via_gc_outbound_file(
+            session_id=session_id, **conv, file_path=str(file_path),
+            filename=args.filename, initial_comment=initial_comment,
+            thread_ts=thread_ts, title=args.title, idempotency_key=args.idempotency_key,
+        )
+
+    def via_adapter() -> dict:
+        return common.upload_via_adapter(
+            session_id=session_id, conversation_id=conv["conversation_id"],
+            kind=conv["kind"], file_path=str(file_path), filename=args.filename,
+            initial_comment=initial_comment, thread_ts=thread_ts, title=args.title,
+            idempotency_key=args.idempotency_key,
+        )
+
+    if named:
+        via, result = common.route_named_channel(
+            args.via or "auto", conv["conversation_id"], via_gc, via_adapter)
+    else:
+        via = args.via or "gc"
+        try:
+            result = via_adapter() if via == "adapter" else via_gc()
+        except (common.AdapterError, common.GCAPIError) as exc:
+            raise SystemExit(str(exc)) from exc
 
     print(json.dumps({
         "session_id": session_id,
@@ -181,9 +193,16 @@ def main(argv: list[str]) -> int:
         "kind": conv["kind"],
         "file_path": str(file_path),
         "thread_ts": thread_ts,
-        "via": args.via,
+        "via": via,
+        **_share_details(result, via, conv["conversation_id"], thread_ts),
         "result": result,
     }, indent=2))
+    if named:
+        delivered, failure = common.interpret_publish_receipt(result)
+        if not delivered:
+            print(f"slack upload failed: delivered=false failure_kind={failure or 'unknown'}",
+                  file=sys.stderr)
+            return 1
     return 0
 
 

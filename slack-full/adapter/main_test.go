@@ -2406,6 +2406,10 @@ func TestHandleHandleAliasDelete(t *testing.T) {
 // for handlePublishFile tests. Each tracker captures the most recent
 // request; per-step error injection lets cases exercise failure modes.
 type fakeSlackFiles struct {
+	starts           atomic.Int32
+	completions      atomic.Int32
+	readback         http.HandlerFunc
+	onComplete       func(http.ResponseWriter, *http.Request)
 	server           *httptest.Server
 	uploadServer     *httptest.Server
 	getURLPath       string
@@ -2462,6 +2466,7 @@ func newFakeSlackFiles(t *testing.T) *fakeSlackFiles {
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/files.getUploadURLExternal":
+			f.starts.Add(1)
 			f.getURLPath = r.URL.Path
 			body, _ := io.ReadAll(r.Body)
 			f.getURLForm = string(body)
@@ -2471,10 +2476,21 @@ func newFakeSlackFiles(t *testing.T) *fakeSlackFiles {
 			resp := strings.ReplaceAll(f.getURLResp, "PLACEHOLDER", f.uploadServer.URL+"/upload")
 			_, _ = w.Write([]byte(resp))
 		case "/files.completeUploadExternal":
+			f.completions.Add(1)
 			f.completePath = r.URL.Path
 			_ = json.NewDecoder(r.Body).Decode(&f.completeBody)
 			w.Header().Set("Content-Type", "application/json")
+			if f.onComplete != nil {
+				f.onComplete(w, r)
+				return
+			}
 			_, _ = w.Write([]byte(f.completeResp))
+		case "/conversations.history", "/conversations.replies":
+			if f.readback != nil {
+				f.readback(w, r)
+				return
+			}
+			_, _ = io.WriteString(w, `{"ok":false,"error":"missing_scope"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -3822,7 +3838,7 @@ func TestSlackPutFileBytesRedactsTokenInError(t *testing.T) {
 	u.RawQuery = q.Encode()
 	tokenURL := u.String()
 
-	err := slackPutFileBytes(tokenURL, "test.txt", []byte("hello"))
+	err := slackPutFileBytes(context.Background(), tokenURL, "test.txt", []byte("hello"))
 	if err == nil {
 		t.Fatal("expected error from non-2xx upload server, got nil")
 	}
@@ -3923,7 +3939,7 @@ func TestSlackGetUploadURLDecodeErrorOmitsBody(t *testing.T) {
 			slackAPIBase = srv.URL
 			t.Cleanup(func() { slackAPIBase = origBase })
 
-			resp, err := slackGetUploadURL("xoxb-fake-bot-token", "plot.png", 42)
+			resp, err := slackGetUploadURL(context.Background(), "xoxb-fake-bot-token", "plot.png", 42)
 			if err == nil {
 				t.Fatalf("expected decode error, got resp=%+v", resp)
 			}
@@ -3954,7 +3970,7 @@ func TestSlackCompleteUploadDecodeErrorOmitsBody(t *testing.T) {
 	slackAPIBase = srv.URL
 	t.Cleanup(func() { slackAPIBase = origBase })
 
-	resp, err := slackCompleteUpload("xoxb-fake-bot-token", slackCompleteUploadReq{})
+	resp, err := slackCompleteUpload(context.Background(), "xoxb-fake-bot-token", slackCompleteUploadReq{})
 	if err == nil {
 		t.Fatalf("expected decode error, got resp=%+v", resp)
 	}
@@ -4462,7 +4478,7 @@ func TestSlackPutFileBytesRedactsTokenOn4xx(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	err := slackPutFileBytes(withUploadToken(srv.URL), "plot.png", []byte("data"))
+	err := slackPutFileBytes(context.Background(), withUploadToken(srv.URL), "plot.png", []byte("data"))
 	if err == nil {
 		t.Fatal("expected error from 403 upload server, got nil")
 	}
@@ -4483,7 +4499,7 @@ func TestSlackPutFileBytesRedactsTokenOnTransportError(t *testing.T) {
 	unreachable := srv.URL
 	srv.Close() // listener closed → connection refused
 
-	err := slackPutFileBytes(withUploadToken(unreachable), "plot.png", []byte("data"))
+	err := slackPutFileBytes(context.Background(), withUploadToken(unreachable), "plot.png", []byte("data"))
 	if err == nil {
 		t.Fatal("expected transport error from closed server, got nil")
 	}
@@ -4506,7 +4522,7 @@ func TestSlackPutFileBytesSanitizes4xxBody(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	err := slackPutFileBytes(withUploadToken(srv.URL), "plot.png", []byte("data"))
+	err := slackPutFileBytes(context.Background(), withUploadToken(srv.URL), "plot.png", []byte("data"))
 	if err == nil {
 		t.Fatal("expected error from 403 upload server, got nil")
 	}

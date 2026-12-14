@@ -8,15 +8,17 @@ helpers actually consumed by ``slack_chat_bind`` and
 
 from __future__ import annotations
 
+import argparse
 import http.client
 import json
 import os
 import pathlib
+import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 
 CSRF_HEADER = "X-GC-Request"
@@ -242,6 +244,84 @@ def gc_get(path: str) -> dict[str, Any]:
 #     bound to the same room never see the message because gc never observes
 #     the publish. Kept for diagnostics; production replies should use the
 #     gc path.
+
+def add_channel_routing(parser: argparse.ArgumentParser, *, required: bool) -> None:
+    """Share named-channel routing between text and files."""
+    parser.add_argument("--conversation-id", required=required,
+                        help="Slack channel id (C..., G..., or D...).")
+    parser.add_argument("--kind", choices=("dm", "room", "thread"),
+                        default="room" if required else None,
+                        help="Named conversation kind (default room).")
+    parser.add_argument(
+        "--via", choices=("auto", "gc", "adapter"),
+        default="auto" if required else None,
+        help=("Named channels default to auto. Use gc for room visibility, "
+              "falling back to the adapter only on a pre-post refusal. "
+              "gc never falls back. adapter skips transcript and peer fanout."
+              + ("" if required else " Bound uploads default to gc.")))
+
+
+def named_conversation(channel: str, kind: str | None) -> dict[str, str]:
+    workspace = os.environ.get("SLACK_WORKSPACE_ID", "").strip()
+    if not channel.strip():
+        raise SystemExit("--conversation-id cannot be empty")
+    if not workspace:
+        raise SystemExit("SLACK_WORKSPACE_ID is not set; cannot construct conversation envelope")
+    try:
+        scope = gc_city_name()
+    except GCAPIError as exc:
+        raise SystemExit(str(exc)) from exc
+    return {"scope_id": scope, "provider": "slack", "account_id": workspace,
+            "conversation_id": channel.strip(), "kind": kind or "room"}
+
+
+def _gc_fallback_reason(exc: GCAPIError) -> str:
+    """Only the gc connection itself or a binding refusal proves no post."""
+    text = str(exc)
+    # A refusal *inside* a gc error response (e.g. notifying a peer)
+    # does not prove that gc was unreachable.
+    if isinstance(exc.__cause__, urllib.error.URLError) and isinstance(
+            exc.__cause__.reason, ConnectionRefusedError):
+        return "the gc API is not reachable"
+    if re.fullmatch(r"POST \S+ failed: <urlopen error (?:\[Errno \d+\] )?Connection refused>", text):
+        return "the gc API is not reachable"
+    refusal = re.fullmatch(r"POST \S+ -> 422: (.*)", text, re.DOTALL)
+    if refusal:
+        try:
+            problem = json.loads(refusal.group(1))
+        except ValueError:
+            return ""
+        if not isinstance(problem, dict):
+            return ""
+        detail = problem.get("detail", "")
+    else:
+        detail = text
+    if isinstance(detail, str) and re.match(
+            r'^(?:no active binding|session "[^"]+" does not own binding) for conversation ', detail):
+        return "this session has no gc binding or room participation for the channel"
+    return ""
+
+
+def route_named_channel(
+    via: str, channel: str, via_gc: Callable[[], dict], via_adapter: Callable[[], dict],
+) -> tuple[str, dict]:
+    if via != "adapter":
+        try:
+            return "gc", via_gc()
+        except GCAPIError as exc:
+            reason = _gc_fallback_reason(exc) if via == "auto" else ""
+            if not reason:
+                raise SystemExit(
+                    f"gc publish failed: {exc}\n"
+                    "The post may or may not exist; check the channel before "
+                    "re-running (a re-run can post a second copy).") from exc
+            print(f"warning: {reason}; posting adapter-direct. Sessions bound "
+                  f"to {channel} will not see this post.", file=sys.stderr)
+    try:
+        return "adapter", via_adapter()
+    except AdapterError as exc:
+        raise SystemExit(str(exc)) from exc
+
 
 def publish_via_gc_outbound(
     *,
@@ -898,6 +978,30 @@ def upload_via_gc_outbound_file(
     return gc_post("/extmsg/outbound-file", body)
 
 
+def adapter_upload_url() -> str:
+    base = adapter_publish_url()
+    return (
+        base.rsplit("/", 1)[0] + "/publish-file"
+        if base.endswith("/publish")
+        else base.rstrip("/") + "/publish-file"
+    )
+
+
+def lookup_upload_receipt(file_id: str, channel: str, thread_ts: str) -> dict[str, Any]:
+    """Read only the cached projection gc drops from its file receipt."""
+    query = urllib.parse.urlencode({
+        "file_id": file_id, "conversation_id": channel, "thread_ts": thread_ts,
+    })
+    try:
+        share = _request("GET", f"{adapter_upload_url()}?{query}", timeout=1.0)
+    except (GCAPIError, ValueError):
+        return {}
+    if (not isinstance(share, dict) or share.get("file_id") != file_id
+            or share.get("conversation_id") != channel or share.get("thread_ts", "") != thread_ts):
+        return {}
+    return share
+
+
 def upload_via_adapter(
     *,
     session_id: str,
@@ -921,12 +1025,6 @@ def upload_via_adapter(
     Bot scope ``files:write`` is required. When missing, the adapter
     returns ``{delivered: false, failure_kind: "auth", error: "missing_scope"}``.
     """
-    base = adapter_publish_url()
-    upload_url = (
-        base.rsplit("/", 1)[0] + "/publish-file"
-        if base.endswith("/publish")
-        else base.rstrip("/") + "/publish-file"
-    )
     body: dict[str, Any] = {
         "session_id": session_id,
         "conversation": {
@@ -949,7 +1047,7 @@ def upload_via_adapter(
     if idempotency_key:
         body["idempotency_key"] = idempotency_key
     try:
-        return _request("POST", upload_url, body, timeout=60.0)
+        return _request("POST", adapter_upload_url(), body, timeout=60.0)
     except GCAPIError as exc:
         raise AdapterError(str(exc)) from exc
 

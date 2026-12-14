@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import pathlib
 import sys
 
@@ -52,66 +51,11 @@ def _load_body(args: argparse.Namespace) -> str:
     return body
 
 
-# gc's HandleOutbound refuses a publish it cannot attribute with one of these
-# strings (internal/extmsg/outbound.go). Both mean gc posted nothing, so the
-# adapter-direct fallback cannot double-post.
-_GC_UNBOUND_MARKERS = (
-    "no active binding for conversation",
-    "does not own binding for conversation",
-)
-# urllib reports a gc that is not listening as a refused connect; nothing was
-# sent, so falling back is safe. A timeout is deliberately absent: gc may have
-# published before the response stalled.
-_GC_UNREACHABLE_MARKERS = (
-    "Connection refused",
-)
-
-
-def _gc_fallback_reason(exc: Exception) -> str:
-    """Return why an adapter-direct fallback is safe after ``exc``, or ""."""
-    text = str(exc)
-    if any(marker in text for marker in _GC_UNBOUND_MARKERS):
-        return "this session has no gc binding or room participation for the channel"
-    if any(marker in text for marker in _GC_UNREACHABLE_MARKERS):
-        return "the gc API is not reachable"
-    return ""
-
-
-def _publish_via_gc(args: argparse.Namespace, session_id: str, body: str) -> dict:
-    return common.publish_via_gc_outbound(
-        session_id=session_id,
-        scope_id=common.gc_city_name(),
-        provider="slack",
-        account_id=os.environ.get("SLACK_WORKSPACE_ID", "").strip(),
-        conversation_id=args.conversation_id,
-        kind=args.kind,
-        text=body,
-        reply_to_message_id=args.thread_ts,
-        idempotency_key=args.idempotency_key,
-    )
-
-
-def _publish_via_adapter(args: argparse.Namespace, session_id: str, body: str) -> dict:
-    return common.publish_to_channel_via_adapter(
-        session_id=session_id,
-        conversation_id=args.conversation_id,
-        text=body,
-        kind=args.kind,
-        thread_ts=args.thread_ts,
-        idempotency_key=args.idempotency_key,
-    )
-
-
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         description="Publish into a Slack channel by id, bypassing gc binding lookup",
     )
-    parser.add_argument("--conversation-id", required=True,
-                        help="Slack channel id (C..., G..., or D...).")
-    parser.add_argument("--kind", default="room",
-                        choices=("dm", "room", "thread"),
-                        help="Conversation kind for the conversation envelope. "
-                             "Defaults to 'room' (channels).")
+    common.add_channel_routing(parser, required=True)
     parser.add_argument("--thread-ts", default="",
                         help="Slack message ts to thread under (optional).")
     parser.add_argument("--session", default="",
@@ -120,13 +64,6 @@ def main(argv: list[str]) -> int:
                              "$GC_SESSION_ID.")
     parser.add_argument("--idempotency-key", default="",
                         help="Caller-supplied idempotency key (optional).")
-    parser.add_argument(
-        "--via", choices=("auto", "gc", "adapter"), default="auto",
-        help=("auto (default): publish through gc /extmsg/outbound so peers "
-              "bound to the room see the post, and fall back to the local "
-              "adapter only when gc refuses for lack of a binding or is not "
-              "listening. gc: never fall back. adapter: post adapter-direct "
-              "(peers bound to the room will not see it)."))
     parser.add_argument("--body", default="")
     parser.add_argument("--body-file", default="")
     parser.add_argument(
@@ -146,34 +83,21 @@ def main(argv: list[str]) -> int:
         except common.GCAPIError as exc:
             raise SystemExit(str(exc)) from exc
 
-    if not os.environ.get("SLACK_WORKSPACE_ID", "").strip():
-        raise SystemExit("SLACK_WORKSPACE_ID is not set; cannot construct conversation envelope")
-
-    via = "adapter" if args.via == "adapter" else "gc"
-    result = None
-    if via == "gc":
-        try:
-            result = _publish_via_gc(args, session_id, body)
-        except common.GCAPIError as exc:
-            reason = _gc_fallback_reason(exc) if args.via == "auto" else ""
-            if not reason:
-                raise SystemExit(
-                    f"gc publish failed: {exc}\n"
-                    "The post may or may not exist; check the channel before "
-                    "re-running (a re-run can post a second copy).") from exc
-            print(f"warning: {reason}; posting adapter-direct. Sessions bound "
-                  f"to {args.conversation_id} will not see this post.",
-                  file=sys.stderr)
-            via = "adapter"
-    if via == "adapter":
-        try:
-            result = _publish_via_adapter(args, session_id, body)
-        except common.AdapterError as exc:
-            raise SystemExit(str(exc)) from exc
+    conv = common.named_conversation(args.conversation_id, args.kind)
+    via, result = common.route_named_channel(
+        args.via, conv["conversation_id"],
+        lambda: common.publish_via_gc_outbound(
+            session_id=session_id, **conv, text=body,
+            reply_to_message_id=args.thread_ts, idempotency_key=args.idempotency_key),
+        lambda: common.publish_to_channel_via_adapter(
+            session_id=session_id, conversation_id=conv["conversation_id"],
+            kind=conv["kind"], text=body, thread_ts=args.thread_ts,
+            idempotency_key=args.idempotency_key),
+    )
 
     print(json.dumps({
         "session_id": session_id,
-        "conversation_id": args.conversation_id,
+        "conversation_id": conv["conversation_id"],
         "thread_ts": args.thread_ts,
         "via": via,
         "result": result,

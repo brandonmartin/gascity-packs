@@ -10,6 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `gc slack upload --conversation-id` accepts a named channel and optional
+  `--thread-ts` with the same room routing as `publish-to-channel`. Bound
+  uploads still default to gc. The CLI returns `message_ts` once the file
+  share appears, or `accepted, not confirmed` and its file ID.
+- Keyed uploads now replay receipts for two minutes in the running adapter.
+  Concurrent retries share one upload. A lost completion response keeps the
+  key reserved, and a different destination or file conflicts. Keyed
+  comments carry the text publish reference marker when it fits. See
+  `referenceMarker` in `adapter/main.go` for the readback contract.
+
 - **Trusted bot apps.** `SLACK_TRUSTED_BOT_APPS` lists Slack app ids whose
   bot messages the legacy inbound path admits like a human message, with
   the actor marked `is_bot` and named from `bot_profile.name`. Each

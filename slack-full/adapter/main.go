@@ -988,7 +988,7 @@ type slackCompleteUploadReq struct {
 }
 
 type slackCompleteUploadResp struct {
-	OK    bool   `json:"ok"`
+	OK    *bool  `json:"ok"`
 	Error string `json:"error,omitempty"`
 	Files []struct {
 		ID string `json:"id"`
@@ -1011,15 +1011,18 @@ type publishFileRequest struct {
 	Metadata         map[string]string `json:"metadata,omitempty"`
 }
 
-// publishFileReceipt mirrors publishReceipt but carries the Slack file_id
-// instead of a chat ts. When Delivered=true, FileID is the canonical
-// reference for the uploaded file (used by tests + downstream tooling).
+// Delivered retains its file meaning: Slack accepted the upload. Only
+// MessageID identifies a confirmed message that can be used for threading.
 type publishFileReceipt struct {
 	Conversation conversationRef `json:"conversation"`
 	FileID       string          `json:"file_id,omitempty"`
 	Delivered    bool            `json:"delivered"`
 	FailureKind  string          `json:"failure_kind,omitempty"`
 	Error        string          `json:"error,omitempty"`
+	MessageID    string          `json:"message_id,omitempty"`
+	Status       string          `json:"status,omitempty"`
+	Marker       string          `json:"reference_marker,omitempty"`
+	oldest       int64           // Lower bound for subsequent reads of the original share.
 }
 
 type slackReactionsAddReq struct {
@@ -1713,13 +1716,14 @@ const (
 // guard in handlePublish point here rather than restating it, so there is one
 // place to edit when the contract changes:
 //
-//   - Marker absence means UNKNOWN, never undelivered. Everything posted
-//     before this change is unmarked; keyed publishes with empty text are not
-//     stamped; text that cannot fit the marker under Slack's ceiling is posted
-//     unstamped (see handlePublish); and keyed file publishes are outside the
-//     contract entirely — handlePublishFile ignores IdempotencyKey and uploads
-//     without a marker, so a reader sweeping "all keyed outbound" will not
-//     find file deliveries.
+//   - Marker absence means UNKNOWN, never undelivered. Older posts and
+//     keyed chat messages with empty text are unmarked. Text that cannot
+//     fit the marker under Slack's ceiling is posted
+//     unstamped (see handlePublish). Keyed file shares stamp initial_comment,
+//     using the marker alone for an empty comment. Older uploads have no
+//     marker. If the stamp would exceed the ceiling, the original comment
+//     goes through unchanged with reference_marker=skipped_too_long. File
+//     readback identifies the share by file ID even without a marker.
 //   - The scan surface is not conversations.history alone. A keyed publish
 //     carrying reply_to_message_id is posted with thread_ts, and history does
 //     not return thread replies — the adapter reads its own threads back
@@ -1736,7 +1740,7 @@ const (
 //     thread_ts half of this — the half that lives in this repo.
 //   - A delivered message can still lose its marker after the fact: Slack
 //     truncates text past its ceiling from the end and answers ok:true. The
-//     stamp guard makes that unreachable for stamped messages, and the
+//     stamp guard keeps text under the known ceiling, and the text
 //     publish receipt reports metadata["truncated"]="true" when Slack warns,
 //     so a reader that keeps receipts can tell this case apart from an
 //     unstamped post instead of inferring it.
@@ -1979,16 +1983,16 @@ func handlePublish(cfg config, reg *identityRegistry, userAliases *userAliasMap,
 // session. This is a Slack platform limitation, not an adapter bug.
 // The identity lookup still happens for log parity with /publish.
 //
-// Delivery evidence here is weaker than /publish's, deliberately and for now:
-// /publish reads its message back and only then sets Delivered (see
-// confirmPublishReceipt), while this path still reports Delivered on Slack's
-// accepted write. The two emit the same receipt schema, so a consumer cannot
-// tell verified delivery from accepted delivery by the receipt alone — treat a
-// delivered /publish-file receipt as "Slack accepted the upload". Closing the
-// gap means reading back the completed post's ts the same way; it is not done
-// here because this change is scoped to the /publish contract.
+// GET with a file ID is a private, read-only lookup for gc-routed uploads.
 func handlePublishFile(cfg config, reg *identityRegistry) http.HandlerFunc {
+	cache := newUploadCache()
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Query().Has("file_id") {
+			cache.lookup(w, r, cfg.slackBotToken)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), uploadTimeout)
+		defer cancel()
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -2076,61 +2080,83 @@ func handlePublishFile(cfg config, reg *identityRegistry) http.HandlerFunc {
 			req.Conversation.ConversationID, filename, len(fileBytes),
 			req.ReplyToMessageID, identitySessionID, identityApplied)
 
-		receipt := publishFileReceipt{Conversation: req.Conversation}
-
-		// Step 1: get a pre-signed upload URL.
-		urlResp, err := slackGetUploadURL(cfg.slackBotToken, filename, len(fileBytes))
-		if err != nil {
-			log.Printf("slack files.getUploadURLExternal error: %v", err)
-			receipt.FailureKind = "transient"
-			receipt.Error = err.Error()
-			writeJSON(w, receipt)
-			return
+		req.Filename, req.Title = filename, title
+		receipt := cache.publish(ctx, cfg.slackBotToken, req, fileBytes)
+		if !receipt.Delivered {
+			log.Printf("publish-file: conv=%s failure=%s error=%s", req.Conversation.ConversationID, receipt.FailureKind, receipt.Error)
 		}
-		if !urlResp.OK {
-			log.Printf("slack files.getUploadURLExternal returned error: %s", urlResp.Error)
-			receipt.FailureKind = mapSlackError(urlResp.Error)
-			receipt.Error = urlResp.Error
-			writeJSON(w, receipt)
-			return
-		}
-
-		// Step 2: POST bytes (multipart) to the pre-signed URL.
-		if err := slackPutFileBytes(urlResp.UploadURL, filename, fileBytes); err != nil {
-			log.Printf("slack file upload error: %v", err)
-			receipt.FailureKind = "transient"
-			receipt.Error = err.Error()
-			writeJSON(w, receipt)
-			return
-		}
-
-		// Step 3: complete the upload — channel posting happens here.
-		completeReq := slackCompleteUploadReq{
-			Files:          []slackCompleteUploadFile{{ID: urlResp.FileID, Title: title}},
-			ChannelID:      req.Conversation.ConversationID,
-			InitialComment: req.InitialComment,
-			ThreadTS:       req.ReplyToMessageID,
-		}
-		completeResp, err := slackCompleteUpload(cfg.slackBotToken, completeReq)
-		if err != nil {
-			log.Printf("slack files.completeUploadExternal error: %v", err)
-			receipt.FailureKind = "transient"
-			receipt.Error = err.Error()
-			writeJSON(w, receipt)
-			return
-		}
-		if !completeResp.OK {
-			log.Printf("slack files.completeUploadExternal returned error: %s", completeResp.Error)
-			receipt.FailureKind = mapSlackError(completeResp.Error)
-			receipt.Error = completeResp.Error
-			writeJSON(w, receipt)
-			return
-		}
-
-		receipt.Delivered = true
-		receipt.FileID = urlResp.FileID
 		writeJSON(w, receipt)
 	}
+}
+
+// A nonempty FileID reserves the key: completion was accepted or its
+// outcome is unknown. Earlier failures and explicit refusals leave it free.
+func sendFile(ctx context.Context, token string, req publishFileRequest, data []byte) publishFileReceipt {
+	ctx, cancel := context.WithTimeout(ctx, uploadWriteTimeout)
+	defer cancel()
+	receipt := publishFileReceipt{Conversation: req.Conversation}
+	urlResp, err := slackGetUploadURL(ctx, token, req.Filename, len(data))
+	if err != nil {
+		receipt.FailureKind, receipt.Error = "transient", err.Error()
+		return receipt
+	}
+	if !urlResp.OK {
+		receipt.FailureKind, receipt.Error = mapSlackError(urlResp.Error), urlResp.Error
+		return receipt
+	}
+	if strings.TrimSpace(urlResp.FileID) == "" {
+		receipt.FailureKind, receipt.Error = "transient", "Slack returned no file id"
+		return receipt
+	}
+	if err := slackPutFileBytes(ctx, urlResp.UploadURL, req.Filename, data); err != nil {
+		receipt.FailureKind, receipt.Error = "transient", err.Error()
+		return receipt
+	}
+
+	comment := req.InitialComment
+	if key := req.IdempotencyKey; key != "" {
+		if len(comment)+referenceMarkerOverhead > slackMaxMessageLength {
+			receipt.Marker = "skipped_too_long"
+		} else {
+			receipt.Marker = referenceMarker(key)
+			if comment != "" {
+				comment += "\n\n"
+			}
+			comment += receipt.Marker
+		}
+	}
+	if ctx.Err() != nil {
+		receipt.FailureKind, receipt.Error = "transient", ctx.Err().Error()
+		return receipt
+	}
+	// Limit the scan to recent shares, allowing for clock skew. Keep the
+	// same lower bound when a delayed keyed retry rechecks the message.
+	receipt.oldest = time.Now().Add(-time.Minute).Unix()
+	complete, err := slackCompleteUpload(ctx, token, slackCompleteUploadReq{
+		Files:     []slackCompleteUploadFile{{ID: urlResp.FileID, Title: req.Title}},
+		ChannelID: req.Conversation.ConversationID, InitialComment: comment, ThreadTS: req.ReplyToMessageID,
+	})
+	if err != nil || complete.OK == nil {
+		if req.IdempotencyKey == "" {
+			receipt.FailureKind, receipt.Error = "transient", "missing Slack completion response"
+			if err != nil {
+				receipt.Error = err.Error()
+			}
+			return receipt
+		}
+		// A broken response is neither an acknowledgement nor a refusal.
+		// Look for the file before reporting uncertainty, and never re-post.
+		receipt.FileID = urlResp.FileID
+		receipt.Status = "completion unknown"
+		receipt.FailureKind, receipt.Error = "permanent", "Slack completion unknown; check the file before resending"
+		return receipt
+	}
+	if !*complete.OK {
+		receipt.FailureKind, receipt.Error = mapSlackError(complete.Error), complete.Error
+		return receipt
+	}
+	receipt.FileID, receipt.Delivered, receipt.Status = urlResp.FileID, true, uploadUnconfirmed
+	return receipt
 }
 
 // confineFileUploadPath validates that path is inside root and returns
@@ -2261,11 +2287,11 @@ func mapSlackError(slackErr string) string {
 // form-urlencoded body and query string for this endpoint; we use form
 // to keep secrets out of access logs. The returned upload_url is a
 // pre-signed URL valid for ~10 minutes.
-func slackGetUploadURL(token, filename string, length int) (*slackGetUploadURLResp, error) {
+func slackGetUploadURL(ctx context.Context, token, filename string, length int) (*slackGetUploadURLResp, error) {
 	form := url.Values{}
 	form.Set("filename", filename)
 	form.Set("length", strconv.Itoa(length))
-	httpReq, err := http.NewRequest(http.MethodPost,
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		slackAPIBase+"/files.getUploadURLExternal",
 		strings.NewReader(form.Encode()))
 	if err != nil {
@@ -2309,7 +2335,7 @@ func slackGetUploadURL(token, filename string, length int) (*slackGetUploadURLRe
 // did not contain the post. The pre-signed URL evidently treats the
 // multipart-with-filename pattern as the canonical shape; raw PUT silently
 // degrades to a "ghost upload" the channel post step can't bind to.
-func slackPutFileBytes(uploadURL string, filename string, body []byte) error {
+func slackPutFileBytes(ctx context.Context, uploadURL string, filename string, body []byte) error {
 	// uploadURL is a pre-signed, token-bearing URL (see doc above). Every
 	// error below reports safeURL — never the raw uploadURL — so its embedded
 	// auth never reaches log.Printf or the HTTP receipt at the publishFile
@@ -2329,7 +2355,7 @@ func slackPutFileBytes(uploadURL string, filename string, body []byte) error {
 	if err := mw.Close(); err != nil {
 		return fmt.Errorf("close multipart writer: %w", err)
 	}
-	req, err := http.NewRequest(http.MethodPost, uploadURL, &buf)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, &buf)
 	if err != nil {
 		return redactTransportError("build upload request to", safeURL, err)
 	}
@@ -2352,9 +2378,9 @@ func slackPutFileBytes(uploadURL string, filename string, body []byte) error {
 // slackCompleteUpload calls files.completeUploadExternal with a JSON body.
 // Channel posting (and threading via thread_ts) happens here, not in a
 // separate chat.postMessage call.
-func slackCompleteUpload(token string, req slackCompleteUploadReq) (*slackCompleteUploadResp, error) {
+func slackCompleteUpload(ctx context.Context, token string, req slackCompleteUploadReq) (*slackCompleteUploadResp, error) {
 	body, _ := json.Marshal(req)
-	httpReq, err := http.NewRequest(http.MethodPost,
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		slackAPIBase+"/files.completeUploadExternal",
 		bytes.NewReader(body))
 	if err != nil {

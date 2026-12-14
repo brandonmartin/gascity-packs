@@ -1,15 +1,19 @@
 # gc slack upload
 
-Upload a local file to the Slack channel a session is bound to. By
-default the upload is routed through gc, mirroring the text-reply
-contract: gc records the upload in the conversation transcript and
-fans out a peer notification to other sessions bound to the same
-room. Pass `--via adapter` to fall back to the legacy direct-to-adapter
-path for diagnostics.
+Upload a local file into the session's bound Slack channel or name the
+destination with `--conversation-id`. Both routes try gc by default so
+the room transcript and peer notifications include the upload.
+
+A named destination bypasses session binding lookup, even if the session
+has a different channel bound. Its default `--via auto` uses the same
+rules as `publish-to-channel`. If gc refuses the target for lack of a
+binding or room participation, or the connection to gc is refused, the
+command warns and posts directly to the adapter. Room peers miss that
+notification. Timeouts and unclear failures never trigger a second post.
 
 Either way the local adapter handles Slack's three-step
 files-upload-v2 protocol (`files.getUploadURLExternal` →
-`PUT bytes` → `files.completeUploadExternal`).
+`POST bytes` → `files.completeUploadExternal`).
 
 Use this instead of describing a file in text — Slack renders the
 upload inline (image preview, syntax-highlighted snippet, etc.) and
@@ -30,6 +34,10 @@ gc slack upload --file ./out/plot.png --thread-current
 # Threaded under a specific message ts
 gc slack upload --file ./out/plot.png --thread-ts 1730000000.123456
 
+# Upload directly into a specified thread with a retry key
+gc slack upload --file ./out/plot.png --conversation-id C12345678 \
+  --thread-ts 1730000000.123456 --idempotency-key plot-run-42
+
 # Override displayed filename / title
 gc slack upload --file /tmp/raw.csv --filename results.csv --title "Run 42 metrics"
 ```
@@ -37,8 +45,12 @@ gc slack upload --file /tmp/raw.csv --filename results.csv --title "Run 42 metri
 ## Flags
 
 - `--file PATH` — local file to upload (required).
-- `--session SID` — session id whose binding to upload into. Defaults
-  to `$GC_SESSION_ID`.
+- `--session SID` — session to credit. Defaults to `$GC_SESSION_ID`.
+- `--conversation-id ID` — explicit Slack destination. Requires
+  `SLACK_WORKSPACE_ID`. Use `--thread-ts` to reply in this channel.
+  `--thread-current` is available only for bound uploads.
+- `--kind room|dm|thread` — conversation kind for a named destination.
+  Defaults to `room`.
 - `--filename NAME` — override displayed filename (defaults to
   `basename(--file)`).
 - `--title TITLE` — display title in Slack (defaults to filename).
@@ -53,11 +65,33 @@ gc slack upload --file /tmp/raw.csv --filename results.csv --title "Run 42 metri
   answered: in a busy shared channel someone else's threaded message
   can arrive first and become the anchor. Pass `--thread-ts <ts>` when
   the anchor has to be exact.
-- `--idempotency-key KEY` — caller-supplied idempotency key for
-  retries.
-- `--via {gc,adapter}` — routing path. `gc` (default) records the
-  upload in the transcript and fans out to peer sessions; `adapter`
-  bypasses gc for diagnostics only.
+- `--idempotency-key KEY` — give one logical upload a unique retry key.
+- `--via auto|gc|adapter` — `auto` is for named destinations only. `gc`
+  never falls back and remains the default for bound uploads. `adapter`
+  bypasses gc room recording and peer fanout.
+
+## Reading the receipt and retrying safely
+
+The JSON includes the actual `via` route and raw `result`. On acceptance,
+`file_id` identifies the file. A confirmed post also has `message_ts`,
+the Slack timestamp to use for replies. `thread_ts` is the requested parent.
+If the post is slow to appear or history cannot be read, the status is
+**accepted, not confirmed**. Slack accepted the file. Do not send it again
+to obtain a timestamp.
+
+With a key, the adapter remembers the result for **two minutes** in memory.
+A matching retry shares the original upload and can recheck an unseen
+message. A changed file, channel, thread or comment conflicts. If the final
+Slack response was lost, completion is unknown. Check the channel and use
+only the original key for a retry within that window. Unkeyed attempts
+are independent uploads.
+
+After expiry or an adapter restart, check Slack before sending again.
+Look in the channel or the specified thread for the file and the comment
+marker `_ref:<first 12 hex digits of SHA-256 of the key>_`. The marker
+appears even with an empty comment. If it would exceed the text limit,
+the original comment is sent and `reference_marker` is `skipped_too_long`.
+An absent marker leaves delivery uncertain.
 
 ## Required Slack scope
 
@@ -82,9 +116,9 @@ explanatory text — that reply will carry the per-session identity.
 
 ## How it works
 
-1. Resolves the session's active extmsg binding to find the
-   target channel id.
-2. **`--via gc` (default)** — POSTs the file metadata to
+1. Uses the named channel if supplied. Otherwise resolves the session's
+   active extmsg binding.
+2. **`--via gc`** — POSTs the file metadata to
    `/v0/city/{city}/extmsg/outbound-file`. gc verifies the binding,
    hands off to the adapter via the FileTransportAdapter interface,
    appends an outbound transcript entry, and emits an
@@ -93,9 +127,10 @@ explanatory text — that reply will carry the per-session identity.
    filename, initial_comment, reply_to_message_id, title}` directly
    to the adapter's `/publish-file` endpoint. No transcript record,
    no peer fanout.
-4. Either way, the adapter handles the three Slack API calls, posts
-   to the channel, and returns a receipt with `{delivered, file_id,
-   failure_kind, error}`.
+4. The adapter looks for the exact file ID in `conversations.history`
+   or `conversations.replies` with bounded retries. For gc receipts that
+   omit the timestamp, the CLI reads the cached details with a private
+   GET to `/publish-file`. A lookup miss leaves the upload accepted.
 
 ## Examples
 
