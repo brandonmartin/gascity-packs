@@ -134,6 +134,7 @@ def test_via_adapter_keeps_direct_adapter_path(
 
     out = json.loads(capsys.readouterr().out)
     assert out["via"] == "adapter"
+    assert captured["body"]["timeout_seconds"] == 58
 
 
 def test_thread_ts_and_idempotency_propagate_through_gc_path(
@@ -401,7 +402,8 @@ def test_named_auto_fallback_preserves_destination(monkeypatch, tmp_path, capsys
                         "--kind", "dm", "--thread-ts", "171.001", "--session", "mine",
                         "--via", "auto", "--idempotency-key", "retry-me"]) == 0
     assert len(calls) == 2
-    assert calls[0][1] == calls[1][1]
+    assert "timeout_seconds" not in calls[0][1]
+    assert {**calls[0][1], "timeout_seconds": 58} == calls[1][1]
     sent = calls[1][1]
     assert sent["conversation"]["conversation_id"] == "DNEW"
     assert sent["conversation"]["kind"] == "dm"

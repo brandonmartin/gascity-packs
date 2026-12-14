@@ -9,14 +9,22 @@ import (
 	"time"
 )
 
-// Leave room for all three readback attempts after the three upload calls.
-// The overall deadline also covers a concurrent retry waiting on the owner.
+// gc waits 30s. The direct CLI waits 60s. Leave room to return the
+// receipt even when the upload or readback exhausts the adapter budget.
 const (
-	uploadWriteTimeout = 15 * time.Second
-	uploadTimeout      = 28 * time.Second
-	lookupTimeout      = 750 * time.Millisecond
-	uploadUnconfirmed  = "accepted, not confirmed"
+	uploadTimeout           = 28 * time.Second
+	maxUploadTimeout        = 58 * time.Second
+	uploadCompletionReserve = time.Second
+	lookupTimeout           = 750 * time.Millisecond
+	uploadUnconfirmed       = "accepted, not confirmed"
 )
+
+func uploadBudget(seconds int) time.Duration {
+	if seconds <= 0 {
+		return uploadTimeout
+	}
+	return time.Duration(min(seconds, int(maxUploadTimeout/time.Second))) * time.Second
+}
 
 // gc's wirePublishFileReceipt forwards FileID but drops message_id and
 // metadata. The CLI can recover just these facts on the private listener.
@@ -93,6 +101,7 @@ func (c *uploadCache) lookup(w http.ResponseWriter, r *http.Request, token strin
 // Transport metadata may differ between gc and a direct adapter request.
 func uploadFingerprint(req publishFileRequest, data []byte) [sha256.Size]byte {
 	req.Metadata = nil
+	req.TimeoutSeconds = 0
 	fields, _ := json.Marshal(req)
 	digest := sha256.Sum256(data)
 	return sha256.Sum256(append(fields, digest[:]...))
@@ -140,7 +149,7 @@ func (c *uploadCache) publish(ctx context.Context, token string, req publishFile
 	if receipt.FileID == "" {
 		receipt = sendFile(ctx, token, req, data)
 	}
-	if receipt.FileID != "" {
+	if receipt.FileID != "" && ctx.Err() == nil {
 		ts, err := readBackFile(ctx, token, req.Conversation.ConversationID, req.ReplyToMessageID, receipt.FileID, receipt.oldest)
 		if err == nil {
 			receipt.Delivered = true

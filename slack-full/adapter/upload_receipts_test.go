@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -46,12 +47,87 @@ func postFile(t *testing.T, handler http.HandlerFunc, req publishFileRequest) pu
 }
 
 func TestUploadBudget(t *testing.T) {
-	if uploadWriteTimeout != 15*time.Second || uploadTimeout != 28*time.Second || lookupTimeout != 750*time.Millisecond {
+	if uploadBudget(0) != 28*time.Second || uploadBudget(58) != 58*time.Second ||
+		uploadBudget(900) != 58*time.Second || uploadCompletionReserve != time.Second ||
+		lookupTimeout != 750*time.Millisecond {
 		t.Fatal("unexpected upload timeouts")
 	}
-	worst := uploadWriteTimeout + time.Duration(slackReadbackTimings.attempts)*slackReadbackHTTPClient.Timeout + time.Duration(slackReadbackTimings.attempts-1)*slackReadbackTimings.delay
-	if worst > uploadTimeout || uploadTimeout+time.Second >= 30*time.Second {
-		t.Fatalf("upload %v plus private lookup must fit gc budget", worst)
+	if uploadTimeout+time.Second >= 30*time.Second || maxUploadTimeout >= 60*time.Second {
+		t.Fatal("no headroom for the receipt and private lookup")
+	}
+}
+
+// Virtual time lets the HTTP stubs spend real production budgets without
+// sleeping on the wall clock. A slow readback gets only the unused time.
+func TestUploadSlowTransfer(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		seconds          int
+		transfer, budget time.Duration
+		expires          bool
+	}{
+		{"gc", 0, 20 * time.Second, 28 * time.Second, false},
+		{"direct", 58, 50 * time.Second, 58 * time.Second, false},
+		{"before completion", 0, 27*time.Second + time.Millisecond, 28 * time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := tempDirResolved(t)
+			path := filepath.Join(dir, "video.mp4")
+			if err := os.WriteFile(path, []byte("video"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				var starts, completions, reads int
+				transfer := tc.transfer
+				transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					var body string
+					switch r.URL.Path {
+					case "/api/files.getUploadURLExternal":
+						starts++
+						body = `{"ok":true,"file_id":"F1","upload_url":"https://stub.invalid/bytes"}`
+					case "/bytes":
+						time.Sleep(transfer)
+						body = "OK"
+					case "/api/files.completeUploadExternal":
+						completions++
+						body = `{"ok":true}`
+					case "/api/conversations.history":
+						reads++
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					default:
+						t.Fatalf("unexpected request %s", r.URL)
+					}
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+				})
+				writeClient, readClient := http.DefaultClient, slackReadbackHTTPClient
+				http.DefaultClient = &http.Client{Transport: transport}
+				slackReadbackHTTPClient = &http.Client{Transport: transport, Timeout: slackReadbackTimings.clientTimeout}
+				defer func() { http.DefaultClient, slackReadbackHTTPClient = writeClient, readClient }()
+				h := handlePublishFile(config{fileUploadRoot: dir, slackBotToken: "test"}, nil)
+				req := publishFileRequest{Conversation: conversationRef{ConversationID: "C1"}, FilePath: path, IdempotencyKey: "slow", TimeoutSeconds: tc.seconds}
+				start := time.Now()
+				got := postFile(t, h, req)
+				if tc.expires {
+					if got.Delivered || got.FileID != "" || got.FailureKind != "transient" || completions != 0 || reads != 0 {
+						t.Fatalf("expired transfer continued: %+v, completions %d, reads %d", got, completions, reads)
+					}
+					transfer = time.Second
+					got = postFile(t, h, req)
+					if starts != 2 || completions != 1 || !got.Delivered {
+						t.Fatalf("key was not released: %+v", got)
+					}
+					return
+				}
+				if !got.Delivered || got.Status != uploadUnconfirmed || got.FileID != "F1" || got.FailureKind != "" || completions != 1 || reads == 0 || time.Since(start) != tc.budget {
+					t.Fatalf("receipt %+v after %s, completions %d, reads %d", got, time.Since(start), completions, reads)
+				}
+				req.TimeoutSeconds = 30
+				if again := postFile(t, h, req); again != got || starts != 1 {
+					t.Fatalf("changed timeout invalidated key: %+v, starts %d", again, starts)
+				}
+			})
+		})
 	}
 }
 

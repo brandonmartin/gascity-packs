@@ -79,6 +79,11 @@ If the post is slow to appear or history cannot be read, the status is
 **accepted, not confirmed**. Slack accepted the file. Do not send it again
 to obtain a timestamp.
 
+The adapter allows 28 seconds for a gc request and up to 58 seconds
+when the CLI contacts it directly. The transfer leaves one second for
+completion. Readback uses only the time remaining after Slack accepts the
+upload. A timeout before the completion call leaves the retry key free.
+
 With a key, the adapter remembers the result for **two minutes** in memory.
 A matching retry shares the original upload and can recheck an unseen
 message. A changed file, channel, thread or comment conflicts. If the final

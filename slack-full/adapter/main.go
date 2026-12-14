@@ -1000,6 +1000,7 @@ type slackCompleteUploadResp struct {
 // the adapter can read). The session-id resolution precedence is the
 // same: explicit SessionID wins over Metadata["source_session_id"].
 type publishFileRequest struct {
+	TimeoutSeconds   int               `json:"timeout_seconds,omitempty"` // Direct callers have a longer HTTP budget.
 	SessionID        string            `json:"session_id,omitempty"`
 	Conversation     conversationRef   `json:"conversation"`
 	FilePath         string            `json:"file_path"`
@@ -1991,8 +1992,7 @@ func handlePublishFile(cfg config, reg *identityRegistry) http.HandlerFunc {
 			cache.lookup(w, r, cfg.slackBotToken)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), uploadTimeout)
-		defer cancel()
+		started := time.Now()
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -2002,6 +2002,8 @@ func handlePublishFile(cfg config, reg *identityRegistry) http.HandlerFunc {
 			http.Error(w, fmt.Sprintf("decode: %v", err), http.StatusBadRequest)
 			return
 		}
+		ctx, cancel := context.WithDeadline(r.Context(), started.Add(uploadBudget(req.TimeoutSeconds)))
+		defer cancel()
 		if strings.TrimSpace(req.FilePath) == "" {
 			http.Error(w, "file_path is required", http.StatusBadRequest)
 			return
@@ -2092,10 +2094,16 @@ func handlePublishFile(cfg config, reg *identityRegistry) http.HandlerFunc {
 // A nonempty FileID reserves the key: completion was accepted or its
 // outcome is unknown. Earlier failures and explicit refusals leave it free.
 func sendFile(ctx context.Context, token string, req publishFileRequest, data []byte) publishFileReceipt {
-	ctx, cancel := context.WithTimeout(ctx, uploadWriteTimeout)
-	defer cancel()
+	// Leave a small reserve for the final POST. It and the optional
+	// readback share the original deadline, however long the transfer took.
+	transfer := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		transfer, cancel = context.WithDeadline(ctx, deadline.Add(-uploadCompletionReserve))
+		defer cancel()
+	}
 	receipt := publishFileReceipt{Conversation: req.Conversation}
-	urlResp, err := slackGetUploadURL(ctx, token, req.Filename, len(data))
+	urlResp, err := slackGetUploadURL(transfer, token, req.Filename, len(data))
 	if err != nil {
 		receipt.FailureKind, receipt.Error = "transient", err.Error()
 		return receipt
@@ -2108,7 +2116,7 @@ func sendFile(ctx context.Context, token string, req publishFileRequest, data []
 		receipt.FailureKind, receipt.Error = "transient", "Slack returned no file id"
 		return receipt
 	}
-	if err := slackPutFileBytes(ctx, urlResp.UploadURL, req.Filename, data); err != nil {
+	if err := slackPutFileBytes(transfer, urlResp.UploadURL, req.Filename, data); err != nil {
 		receipt.FailureKind, receipt.Error = "transient", err.Error()
 		return receipt
 	}
@@ -2125,8 +2133,8 @@ func sendFile(ctx context.Context, token string, req publishFileRequest, data []
 			comment += receipt.Marker
 		}
 	}
-	if ctx.Err() != nil {
-		receipt.FailureKind, receipt.Error = "transient", ctx.Err().Error()
+	if err := transfer.Err(); err != nil {
+		receipt.FailureKind, receipt.Error = "transient", err.Error()
 		return receipt
 	}
 	// Limit the scan to recent shares, allowing for clock skew. Keep the

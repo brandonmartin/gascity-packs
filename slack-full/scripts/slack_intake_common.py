@@ -1026,6 +1026,7 @@ def upload_via_adapter(
     returns ``{delivered: false, failure_kind: "auth", error: "missing_scope"}``.
     """
     body: dict[str, Any] = {
+        "timeout_seconds": 58,  # Leave response headroom inside the 60s direct timeout.
         "session_id": session_id,
         "conversation": {
             "scope_id": gc_city_name(),
