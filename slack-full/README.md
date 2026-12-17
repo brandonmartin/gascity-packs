@@ -709,3 +709,28 @@ or similar so slack/discord/teams/etc. don't all reimplement it.
 
 For now we're porting feature-by-feature, against real usage from the
 oversight-rig pack.
+
+### Text publish receipts and retry keys
+
+A text post Slack accepted returns `delivered: true` and `message_id`.
+If readback cannot confirm its content, it also returns
+`metadata.delivery_status: accepted_unconfirmed` and the existing
+`metadata.readback` detail. This means posted, unverified; never repost it
+merely because the read failed. The publish CLI exits 0 for acceptance.
+Older pins returned `delivered: false` with a readback failure instead.
+
+Keyed text publishes retain the original receipt across adapter processes
+and restarts for two minutes, in `<GC_CITY_PATH>/.gc/slack/publish-receipts`
+(or `/tmp/gc-slack-adapter/publish-receipts` without a city path). A durable
+intent also blocks reposting after an interrupted or uncertain write.
+Conflicting reuse of a key returns HTTP 409. Storage failures stop publishing;
+they never fall back to an empty cache. The journal stores hashes and receipts,
+not message bodies or tokens, and sweeps expired entries on keyed requests.
+A shared file lock serializes keyed text sends within this adapter store.
+After the window, inspect Slack and the reference marker before sending again.
+Unkeyed sends have no replay protection. File upload retry memory is unchanged.
+
+A text reply target must be a readable thread root; reply timestamps and
+unreadable targets are refused before posting. Use the root timestamp from
+the thread reader. Thread-root validation adds at most one four-second GET
+before the existing ten-second POST and 12.4-second readback budget.

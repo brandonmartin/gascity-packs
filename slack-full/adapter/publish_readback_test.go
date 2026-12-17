@@ -73,50 +73,6 @@ func TestSlackReadbackTimingDefaults(t *testing.T) {
 	}
 }
 
-// TestSlackReadbackReceiptFailureMapsOntoGCVocabulary pins the wire contract.
-//
-// gc's PublishFailureKind is a closed set, but it is a string typedef, so an
-// adapter-invented kind deserializes without error and every consumer written
-// against the documented enum silently takes its default arm. The bug that
-// causes is invisible from this side — nothing here would fail — so the mapping
-// is pinned against the literal gc vocabulary instead, and the adapter's own
-// classification is asserted to survive in metadata rather than on the wire.
-func TestSlackReadbackReceiptFailureMapsOntoGCVocabulary(t *testing.T) {
-	gcVocabulary := map[string]bool{
-		"unsupported": true, "transient": true, "rate_limited": true,
-		"permanent": true, "auth": true, "not_found": true,
-	}
-	tests := []struct {
-		readback string
-		wantKind string
-	}{
-		{slackReadbackUnconfirmed, "permanent"},
-		{slackReadbackUnavailable, "transient"},
-		{slackReadbackAuth, "auth"},
-	}
-	for _, test := range tests {
-		t.Run(test.readback, func(t *testing.T) {
-			kind, detail := slackReadbackReceiptFailure(
-				readbackFailure(test.readback, false, "readback failed"))
-			if kind != test.wantKind {
-				t.Errorf("failure kind = %q, want %q", kind, test.wantKind)
-			}
-			if !gcVocabulary[kind] {
-				t.Errorf("failure kind %q is outside gc's PublishFailureKind set %v", kind, gcVocabulary)
-			}
-			if detail != test.readback {
-				t.Errorf("metadata detail = %q, want %q: the closed enum cannot carry it, so metadata must",
-					detail, test.readback)
-			}
-		})
-	}
-	// An untyped error is the "we do not know" case and must not claim more
-	// than transient.
-	if kind, detail := slackReadbackReceiptFailure(errors.New("unknown")); kind != "transient" || detail != slackReadbackUnavailable {
-		t.Errorf("untyped error mapped to (%q, %q), want (transient, %q)", kind, detail, slackReadbackUnavailable)
-	}
-}
-
 func TestReadBackPublishedMessageFromChannelHistory(t *testing.T) {
 	newSlackReadbackServer(t, "/conversations.history", func(query url.Values) {
 		assertSlackReadbackQuery(t, query, "C123", "1700.001", "1")
@@ -542,26 +498,26 @@ func TestHandlePublishRequiresExactSlackReadback(t *testing.T) {
 			// the identical payload cannot change that, so the kind a caller's
 			// retry policy reads is permanent — with the adapter's own
 			// classification alongside it, since gc's enum cannot say it.
-			name:         "missing message fails loudly",
-			history:      `{"ok":true,"messages":[]}`,
-			wantFailure:  "permanent",
-			wantReadback: slackReadbackUnconfirmed,
+			name:          "missing message fails loudly",
+			history:       `{"ok":true,"messages":[]}`,
+			wantDelivered: true,
+			wantReadback:  slackReadbackUnconfirmed,
 		},
 		{
 			// A token that cannot read history is a provisioning fault, and
 			// gc's vocabulary already has the word for it. Distinguishing this
 			// from the case above is the point: one says "fix the token", the
 			// other says "the message is not there".
-			name:         "broken read path is distinct from absent acknowledgement",
-			history:      `{"ok":false,"error":"missing_scope"}`,
-			wantFailure:  "auth",
-			wantReadback: slackReadbackAuth,
+			name:          "broken read path is distinct from absent acknowledgement",
+			history:       `{"ok":false,"error":"missing_scope"}`,
+			wantDelivered: true,
+			wantReadback:  slackReadbackAuth,
 		},
 		{
-			name:         "unavailable read path is retryable",
-			history:      `{"ok":false,"error":"internal_error"}`,
-			wantFailure:  "transient",
-			wantReadback: slackReadbackUnavailable,
+			name:          "unavailable read path is retryable",
+			history:       `{"ok":false,"error":"internal_error"}`,
+			wantDelivered: true,
+			wantReadback:  slackReadbackUnavailable,
 		},
 	}
 	for _, test := range tests {
@@ -603,16 +559,7 @@ func TestHandlePublishRequiresExactSlackReadback(t *testing.T) {
 	}
 }
 
-// TestHandlePublishReplaysPostedButUnconfirmedReceipt is F2's control on the
-// side where the message is probably in Slack.
-//
-// A write Slack accepted whose read leg then failed leaves the adapter knowing
-// only that Slack took the message. Refusing to remember that receipt hands the
-// caller's retry to the post path, which duplicates a message that is very
-// probably in the channel — the exact duplicate the dedup chokepoint exists to
-// absorb. So the receipt is remembered and the retry re-verifies by readback
-// instead of re-posting; here the second read succeeds, and the caller gets a
-// delivered receipt for the message it already sent.
+// Replay retains acceptance and the original readback uncertainty.
 func TestHandlePublishReplaysPostedButUnconfirmedReceipt(t *testing.T) {
 	fastReadbackTimings(t)
 	var posts, reads atomic.Int32
@@ -648,28 +595,24 @@ func TestHandlePublishReplaysPostedButUnconfirmedReceipt(t *testing.T) {
 	}
 
 	first := publish()
-	if first.Delivered || first.MessageID != "1700.001" {
-		t.Fatalf("first receipt = %+v, want undelivered with the real ts Slack answered", first)
+	if !first.Delivered || first.MessageID != "1700.001" {
+		t.Fatalf("first receipt = %+v, want accepted with the real ts Slack answered", first)
 	}
 
 	second := publish()
 	if !second.Delivered || second.MessageID != "1700.001" {
-		t.Fatalf("retry receipt = %+v, want the re-verified message marked delivered", second)
+		t.Fatalf("retry receipt = %+v, want the original accepted receipt", second)
 	}
 	if got := posts.Load(); got != 1 {
-		t.Fatalf("chat.postMessage called %d times, want 1: the retry must re-verify, not re-post", got)
+		t.Fatalf("chat.postMessage called %d times, want 1: the retry must return the first receipt", got)
 	}
-	if second.Metadata[receiptMetadataKeyReadback] != "" {
-		t.Errorf("re-verified receipt still blames the readback: metadata = %v", second.Metadata)
+	if second.Metadata["delivery_status"] != "accepted_unconfirmed" {
+		t.Errorf("replayed receipt lost readback uncertainty: metadata = %v", second.Metadata)
 	}
 }
 
-// TestHandlePublishReleasesTheKeyWhenSlackDoesNotHaveTheMessage is the other
-// side of F2, and the reason the remembered receipt is not simply replayed. If
-// the re-verification positively reports the message absent, the key must be
-// released so the caller's retry actually posts — remembering it forever would
-// turn one lost message into permanent silence on that key.
-func TestHandlePublishReleasesTheKeyWhenSlackDoesNotHaveTheMessage(t *testing.T) {
+// An empty readback never frees a key after Slack accepted the write.
+func TestHandlePublishKeepsTheKeyWhenReadbackCannotFindTheMessage(t *testing.T) {
 	fastReadbackTimings(t)
 	var posts, reads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -677,7 +620,7 @@ func TestHandlePublishReleasesTheKeyWhenSlackDoesNotHaveTheMessage(t *testing.T)
 		if strings.HasPrefix(r.URL.Path, "/conversations.") {
 			// First publish: the read leg is down, so the receipt is
 			// remembered. Afterwards the read works and reports the message
-			// absent, which releases the key.
+			// absent; this must still retain the key.
 			if reads.Add(1) <= int32(slackReadbackTimings.attempts) {
 				w.WriteHeader(http.StatusBadGateway)
 				return
@@ -705,8 +648,8 @@ func TestHandlePublishReleasesTheKeyWhenSlackDoesNotHaveTheMessage(t *testing.T)
 		t.Fatalf("chat.postMessage called %d times on the first publish, want 1", got)
 	}
 	publish()
-	if got := posts.Load(); got != 2 {
-		t.Fatalf("chat.postMessage called %d times, want 2: a readback that proves the message absent must free the key", got)
+	if got := posts.Load(); got != 1 {
+		t.Fatalf("chat.postMessage called %d times, want 1: failed readback cannot authorize another POST", got)
 	}
 }
 

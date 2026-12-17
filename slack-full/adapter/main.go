@@ -494,6 +494,7 @@ type config struct {
 	// rig's workdir (read from <cityPath>/.beads/routes.jsonl) and
 	// `gc sling` from the city root. Empty when GC_CITY_PATH is unset;
 	// the rig dispatch path surfaces a fix-it ephemeral in that case.
+	publishReceiptDir  string
 	cityPath           string
 	threadContextCache *threadContextCache
 	// slackThreadContextLimit caps how many replies the adapter asks
@@ -1180,6 +1181,7 @@ func run(waitLimit time.Duration) {
 	// any handler closes over it. cap is a fixed positive int —
 	// loadConfig rejected 0/negative. sec-S-04. gc-px8.7.
 	cfg.dispatchSem = make(chan struct{}, cfg.dispatchConcurrency)
+	cfg.publishReceiptDir = companyStateDirDefault(cfg.cityPath, "publish-receipts")
 	// Wire the process-wide thread-context cache. Nil-safe consumer
 	// path; only the production main() initializes it. gc-px8.5.
 	cfg.threadContextCache = newThreadContextCache()
@@ -1620,6 +1622,7 @@ const publishDedupTTL = 2 * time.Minute
 // now that a write Slack accepted can still fail its readback. An empty
 // idempotency key disables dedup for that call.
 type publishDedupCache struct {
+	gate    sync.Mutex
 	mu      sync.Mutex
 	entries map[string]publishDedupEntry
 	ttl     time.Duration
@@ -1657,28 +1660,10 @@ func (c *publishDedupCache) Get(key string) (publishReceipt, bool) {
 	return e.receipt, true
 }
 
-// publishReceiptBlocksRepost reports whether a retry on the same idempotency
-// key must be answered from this receipt instead of posting again.
-//
-// A delivered receipt replays outright. The harder case is a write Slack
-// accepted — ok:true with a real ts — whose readback then failed. If the read
-// leg itself was unavailable, or the token cannot read history at all, nothing
-// is known about the message except that Slack took it, so re-posting would
-// duplicate a message that is very probably in the channel. Those receipts are
-// remembered and re-verified (replayPublishReceipt) rather than replayed as-is.
-//
-// readback_unconfirmed stays strict and is never remembered: there the read
-// path answered and the message was not in the channel, so the key must be
-// free to post again.
+// A timestamp is evidence Slack accepted the write. No readback failure can
+// prove that re-posting is safe (wrong thread, indexing delay, or truncation).
 func publishReceiptBlocksRepost(receipt publishReceipt) bool {
-	if receipt.Delivered {
-		return true
-	}
-	switch receipt.Metadata[receiptMetadataKeyReadback] {
-	case slackReadbackUnavailable, slackReadbackAuth:
-		return receipt.MessageID != ""
-	}
-	return false
+	return receipt.Delivered || receipt.MessageID != ""
 }
 
 // Put records a receipt a retry must not re-post (publishReceiptBlocksRepost)
@@ -1699,9 +1684,7 @@ func (c *publishDedupCache) Put(key string, receipt publishReceipt) {
 	}
 }
 
-// Delete forgets key. It is how a remembered posted-but-unconfirmed receipt is
-// released once a later readback proves the message is not in the channel: the
-// key has to be free to post again at that point.
+// Delete forgets a receipt explicitly; readback must never call this.
 func (c *publishDedupCache) Delete(key string) {
 	if key == "" {
 		return
@@ -1784,7 +1767,7 @@ func referenceMarker(idempotencyKey string) string {
 	return "_ref:" + referenceSuffix(idempotencyKey) + "_"
 }
 
-func handlePublish(cfg config, reg *identityRegistry, userAliases *userAliasMap, dedup *publishDedupCache) http.HandlerFunc {
+func handlePublishMemory(cfg config, reg *identityRegistry, userAliases *userAliasMap, dedup *publishDedupCache) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1823,6 +1806,9 @@ func handlePublish(cfg config, reg *identityRegistry, userAliases *userAliasMap,
 			return
 		}
 
+		// Serialize the memory fallback too; Get followed by POST is not atomic.
+		dedup.gate.Lock()
+		defer dedup.gate.Unlock()
 		// Rewrite outbound @handle body mentions to Slack mention syntax
 		// for handles the operator has mapped (gpk-uha7). Unmapped handles
 		// and a nil/empty map leave the text untouched, so this is a no-op
@@ -1932,6 +1918,13 @@ func handlePublish(cfg config, reg *identityRegistry, userAliases *userAliasMap,
 			return
 		}
 
+		if post.ThreadTS != "" {
+			if err := validatePublishThread(cfg.slackBotToken, post.Channel, post.ThreadTS); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(publishReceipt{Conversation: req.Conversation, FailureKind: "permanent", Metadata: map[string]string{"reply_target_error": err.Error()}})
+				return
+			}
+		}
 		slackResp, err := postToSlack(cfg.slackBotToken, post)
 		receipt := publishReceipt{Conversation: req.Conversation}
 		switch {
@@ -1954,6 +1947,15 @@ func handlePublish(cfg config, reg *identityRegistry, userAliases *userAliasMap,
 			}
 		default:
 			receipt.MessageID = slackResp.TS
+			receipt.Delivered = true
+			receipt.Metadata = map[string]string{"delivery_status": "accepted_unconfirmed", receiptMetadataKeyReadback: slackReadbackUnavailable}
+			if save, ok := r.Context().Value(publishSaveKey{}).(func(publishReceipt) error); ok {
+				if err := save(receipt); err != nil {
+					log.Printf("persist accepted publish receipt: %v", err)
+					_ = json.NewEncoder(w).Encode(receipt)
+					return
+				}
+			}
 			// A delivered-but-truncated message is still ok:true with a real
 			// message_id, so none of the receipt's named fields can show it. On
 			// a keyed publish the marker is the tail of the text, so truncation
@@ -1976,16 +1978,7 @@ func handlePublish(cfg config, reg *identityRegistry, userAliases *userAliasMap,
 				}
 				receipt.Metadata["truncated"] = "true"
 			}
-			// The truncation warning is recorded before the readback so the
-			// wire fact survives either outcome: it is what Slack reported
-			// about this write, while Delivered below is what the read API can
-			// confirm. Truncation also fails the readback, so a truncated
-			// publish now reports Delivered:false with FailureKind "permanent"
-			// (metadata["readback"]="readback_unconfirmed") *and*
-			// metadata["truncated"] — strictly more than either half could say
-			// alone. Permanent is the honest kind there: the same oversized
-			// payload truncates identically on every retry, so re-sending it
-			// can only add another visible partial message.
+
 			target.messageTS = slackResp.TS
 			confirmPublishReceipt(cfg.slackBotToken, &receipt, target)
 		}

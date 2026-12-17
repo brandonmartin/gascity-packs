@@ -15,24 +15,11 @@ import (
 
 const slackReadbackResponseLimit = 1 << 20
 
-// Readback classifications. These are the adapter's own vocabulary and never
-// reach the wire on their own: slackReadbackReceiptFailure maps them onto gc's
-// closed PublishFailureKind set and carries the value here as receipt metadata
-// instead. See that function for why.
+// Readback classifications travel in metadata, separately from acceptance.
 const (
 	slackReadbackUnconfirmed = "readback_unconfirmed"
 	slackReadbackUnavailable = "readback_unavailable"
 	slackReadbackAuth        = "readback_auth"
-)
-
-// gc's PublishFailureKind vocabulary, as far as this file needs it
-// (gascity internal/extmsg/types.go: unsupported|transient|rate_limited|
-// permanent|auth|not_found). Named here so the mapping below reads as a
-// mapping rather than as bare strings.
-const (
-	publishFailureTransient = "transient"
-	publishFailurePermanent = "permanent"
-	publishFailureAuth      = "auth"
 )
 
 // receiptMetadataKeyReadback carries the readback classification that
@@ -128,39 +115,6 @@ func slackReadbackFailureKind(err error) string {
 func slackReadbackIsRetryable(err error) bool {
 	typed, ok := err.(*slackReadbackError)
 	return ok && typed.retryable
-}
-
-// slackReadbackReceiptFailure maps a readback failure onto gc's
-// PublishFailureKind vocabulary and returns the adapter-level detail to record
-// under receiptMetadataKeyReadback.
-//
-// gc's PublishFailureKind is a closed, documented set. Because it is a string
-// typedef, an adapter-invented value deserializes silently and every consumer
-// written against the documented enum falls through its default arm — the
-// receipt would carry a kind no retry policy can read. So the wire gets a value
-// from gc's vocabulary and the metadata carries which readback outcome produced
-// it, which is strictly more than an unknown enum value would have told anyone:
-//
-//   - unconfirmed → permanent. The read path answered and the message was not
-//     there (or was different text). Re-posting the identical payload cannot
-//     change that; the truncation path is the clearest case, since an oversized
-//     body truncates the same way every time.
-//   - unavailable → transient. The read leg failed, so nothing is known about
-//     the message; retrying is the right response and is safe because
-//     handlePublish caches this receipt for re-verification rather than
-//     re-posting (see publishReceiptBlocksRepost).
-//   - auth      → auth. A token missing history scope is a configuration
-//     fault, and gc's vocabulary already has the word for it.
-func slackReadbackReceiptFailure(err error) (kind, detail string) {
-	detail = slackReadbackFailureKind(err)
-	switch detail {
-	case slackReadbackUnconfirmed:
-		return publishFailurePermanent, detail
-	case slackReadbackAuth:
-		return publishFailureAuth, detail
-	default:
-		return publishFailureTransient, detail
-	}
 }
 
 // slackEntityUnescape reverses the three entities Slack escapes when it stores
@@ -475,10 +429,8 @@ func matchReadbackMessage(message slackReadbackMessage, target slackReadbackTarg
 	return nil
 }
 
-// confirmPublishReceipt runs the readback for a write Slack accepted and
-// records what it proved on the receipt. It is the only place Delivered is set
-// for a successful post: chat.postMessage's own answer is not delivery
-// evidence, which is the premise this whole path exists to enforce.
+// confirmPublishReceipt records readback separately from Slack acceptance.
+// A failed read cannot turn an accepted write into permission to repost.
 func confirmPublishReceipt(token string, receipt *publishReceipt, target slackReadbackTarget) {
 	err := readBackPublishedMessage(slackReadbackHTTPClient, token, target)
 	if err == nil {
@@ -488,27 +440,22 @@ func confirmPublishReceipt(token string, receipt *publishReceipt, target slackRe
 		// failed, or a caller would see a delivered receipt still blaming the
 		// readback.
 		delete(receipt.Metadata, receiptMetadataKeyReadback)
+		delete(receipt.Metadata, "delivery_status")
 		return
 	}
 	log.Printf("slack readback failed: %v", err)
-	kind, detail := slackReadbackReceiptFailure(err)
-	receipt.Delivered = false
-	receipt.FailureKind = kind
+	detail := slackReadbackFailureKind(err)
+	receipt.Delivered = true
+	receipt.FailureKind = ""
 	if receipt.Metadata == nil {
 		receipt.Metadata = map[string]string{}
 	}
 	receipt.Metadata[receiptMetadataKeyReadback] = detail
+	receipt.Metadata["delivery_status"] = "accepted_unconfirmed"
 }
 
-// replayPublishReceipt answers a retry on an idempotency key that already
-// produced a receipt, without posting to Slack again.
-//
-// A delivered receipt is returned as it stands. A posted-but-unconfirmed one —
-// a write Slack accepted whose read leg was unavailable — is re-verified
-// instead: the message very probably exists, so the one thing this must not do
-// is post it a second time. Only a readback that positively reports the message
-// absent releases the key, and then by returning ok=false so the caller's
-// normal post path runs.
+// replayPublishReceipt returns the original receipt, including uncertainty.
+// No readback result releases an accepted timestamp during the dedup window.
 func replayPublishReceipt(
 	token string,
 	dedup *publishDedupCache,
@@ -519,18 +466,6 @@ func replayPublishReceipt(
 	if !ok {
 		return publishReceipt{}, false
 	}
-	if cached.Delivered {
-		return cached, true
-	}
-	target.messageTS = cached.MessageID
-	confirmPublishReceipt(token, &cached, target)
-	if !cached.Delivered && cached.Metadata[receiptMetadataKeyReadback] == slackReadbackUnconfirmed {
-		log.Printf("publish: dedup re-verify idem=%s ts=%s -> Slack does not have the message; releasing the key",
-			key, cached.MessageID)
-		dedup.Delete(key)
-		return publishReceipt{}, false
-	}
-	dedup.Put(key, cached)
 	return cached, true
 }
 
