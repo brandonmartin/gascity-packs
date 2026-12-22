@@ -110,6 +110,13 @@ and prints the receipt — no exception is raised. Steps to grant:
 
 No restart needed; the next `gc slack upload` picks up the scope.
 
+## Upload path
+
+The adapter reads files only under `FILE_UPLOAD_ROOT`. An outside path or a
+symlink that escapes the root returns `failure_kind: "invalid_path"`; the
+command exits non-zero and the receipt names the configured root and requested
+path. Slack authentication failures continue to use `failure_kind: "auth"`.
+
 ## Identity caveat
 
 Files post under the bot's default identity, NOT the per-session

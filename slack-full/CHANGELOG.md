@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Upload paths outside `FILE_UPLOAD_ROOT`, including symlink escapes, now
+  return an `invalid_path` receipt naming the configured root and requested
+  path. Slack authentication failures remain `auth`.
+
 - **A 5xx or transport error on the inbound POST no longer drops the
   message.** When `POST /v0/city/{city}/extmsg/inbound` failed, the legacy
   path logged `inbound POST failed` and dropped the Slack message. A 5xx

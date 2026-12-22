@@ -2522,15 +2522,16 @@ func TestHandlePublishFile(t *testing.T) {
 		// extraSetup runs before the request, with the per-test root.
 		// Used to plant symlinks or files outside the root for escape
 		// cases.
-		extraSetup     func(t *testing.T, root string) string
-		wantStatus     int
-		wantDelivered  bool
-		wantFailKind   string
-		wantFileID     string
-		wantChannel    string
-		wantThreadTS   string
-		wantInitial    string
-		wantUploadBody string
+		extraSetup      func(t *testing.T, root string) string
+		wantStatus      int
+		wantDelivered   bool
+		wantFailKind    string
+		wantInvalidPath bool
+		wantFileID      string
+		wantChannel     string
+		wantThreadTS    string
+		wantInitial     string
+		wantUploadBody  string
 	}{
 		{
 			name:           "happy path with thread + initial comment",
@@ -2583,20 +2584,33 @@ func TestHandlePublishFile(t *testing.T) {
 		{
 			name:   "absolute path outside root rejected",
 			method: http.MethodPost,
-			body: `{"conversation":{"conversation_id":"C1"},` +
-				`"file_path":"/etc/passwd"}`,
-			wantStatus: http.StatusForbidden,
+			extraSetup: func(t *testing.T, _ string) string {
+				outside := filepath.Join(t.TempDir(), "outside.txt")
+				if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
+					t.Fatalf("seed outside file: %v", err)
+				}
+				return outside
+			},
+			body:            `{"conversation":{"conversation_id":"C1"},"file_path":"PLACEHOLDER"}`,
+			wantStatus:      http.StatusOK,
+			wantFailKind:    "invalid_path",
+			wantInvalidPath: true,
 		},
 		{
 			name:   "traversal escape rejected",
 			method: http.MethodPost,
-			extraSetup: func(_ *testing.T, root string) string {
-				// root/../../../etc/passwd canonicalizes outside
-				// root, so confinement must reject before any IO.
-				return filepath.Join(root, "..", "..", "..", "etc", "passwd")
+			extraSetup: func(t *testing.T, root string) string {
+				outside := filepath.Join(filepath.Dir(root), "outside.txt")
+				if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
+					t.Fatalf("seed outside file: %v", err)
+				}
+				return root + string(os.PathSeparator) + ".." +
+					string(os.PathSeparator) + filepath.Base(outside)
 			},
-			body:       `{"conversation":{"conversation_id":"C1"},"file_path":"PLACEHOLDER"}`,
-			wantStatus: http.StatusForbidden,
+			body:            `{"conversation":{"conversation_id":"C1"},"file_path":"PLACEHOLDER"}`,
+			wantStatus:      http.StatusOK,
+			wantFailKind:    "invalid_path",
+			wantInvalidPath: true,
 		},
 		{
 			name:   "symlink escape rejected",
@@ -2615,8 +2629,10 @@ func TestHandlePublishFile(t *testing.T) {
 				}
 				return link
 			},
-			body:       `{"conversation":{"conversation_id":"C1"},"file_path":"PLACEHOLDER"}`,
-			wantStatus: http.StatusForbidden,
+			body:            `{"conversation":{"conversation_id":"C1"},"file_path":"PLACEHOLDER"}`,
+			wantStatus:      http.StatusOK,
+			wantFailKind:    "invalid_path",
+			wantInvalidPath: true,
 		},
 		{
 			name:       "GET rejected",
@@ -2713,6 +2729,10 @@ func TestHandlePublishFile(t *testing.T) {
 				}
 				body = strings.ReplaceAll(body, "PLACEHOLDER", path)
 			}
+			var submitted publishFileRequest
+			if err := json.Unmarshal([]byte(body), &submitted); err != nil && tc.wantInvalidPath {
+				t.Fatalf("decode submitted request: %v", err)
+			}
 
 			reg, err := newIdentityRegistry(filepath.Join(t.TempDir(), "id.json"))
 			if err != nil {
@@ -2747,6 +2767,16 @@ func TestHandlePublishFile(t *testing.T) {
 			}
 			if got.FailureKind != tc.wantFailKind {
 				t.Errorf("failure_kind = %q, want %q", got.FailureKind, tc.wantFailKind)
+			}
+			if tc.wantInvalidPath {
+				wantError := fmt.Sprintf("file must be under %q: %q", cfg.fileUploadRoot, submitted.FilePath)
+				if got.Error != wantError {
+					t.Errorf("error = %q, want %q", got.Error, wantError)
+				}
+				if fake.starts.Load() != 0 || fake.completions.Load() != 0 || len(fake.uploadedBytes) != 0 {
+					t.Errorf("invalid path reached Slack upload: starts %d, completions %d, bytes %d",
+						fake.starts.Load(), fake.completions.Load(), len(fake.uploadedBytes))
+				}
 			}
 			if !tc.wantDelivered {
 				return

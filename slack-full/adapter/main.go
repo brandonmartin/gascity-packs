@@ -2053,10 +2053,11 @@ func handlePublishFile(cfg config, reg *identityRegistry) http.HandlerFunc {
 		}
 		resolvedPath, err := confineFileUploadPath(cfg.fileUploadRoot, req.FilePath)
 		if err != nil {
-			// Use the request path verbatim in the error so operators
-			// can correlate logs without leaking the canonicalized
-			// (post-symlink) target.
-			http.Error(w, fmt.Sprintf("file_path %q outside FILE_UPLOAD_ROOT: %v", req.FilePath, err), http.StatusForbidden)
+			writeJSON(w, publishFileReceipt{
+				Conversation: req.Conversation,
+				FailureKind:  "invalid_path",
+				Error:        fmt.Sprintf("file must be under %q: %q", cfg.fileUploadRoot, req.FilePath),
+			})
 			return
 		}
 		fi, err := os.Stat(resolvedPath)
@@ -2078,7 +2079,11 @@ func handlePublishFile(cfg config, reg *identityRegistry) http.HandlerFunc {
 			return
 		}
 		if _, err := confineFileUploadPath(cfg.fileUploadRoot, realPath); err != nil {
-			http.Error(w, fmt.Sprintf("file_path %q resolves outside FILE_UPLOAD_ROOT: %v", req.FilePath, err), http.StatusForbidden)
+			writeJSON(w, publishFileReceipt{
+				Conversation: req.Conversation,
+				FailureKind:  "invalid_path",
+				Error:        fmt.Sprintf("file must be under %q: %q", cfg.fileUploadRoot, req.FilePath),
+			})
 			return
 		}
 		fileBytes, err := readConfinedFile(cfg.fileUploadRoot, realPath)

@@ -481,6 +481,28 @@ def test_named_adapter_only_and_rejection(monkeypatch, tmp_path, capsys):
     assert "failure_kind=permanent" in capsys.readouterr().err
 
 
+def test_invalid_path_receipt_exits_nonzero(monkeypatch, tmp_path, capsys):
+    upload, common = _import_modules()
+    monkeypatch.setattr(common, "look_up_binding", lambda _sid: _fake_binding())
+    receipt = {
+        "delivered": False,
+        "failure_kind": "invalid_path",
+        "error": f"file must be under {tmp_path / 'outbox'}: {tmp_path / 'outside.txt'}",
+    }
+
+    def request(method, url, body=None, **kwargs):
+        assert method == "POST"
+        assert url.endswith("/publish-file")
+        return receipt
+
+    monkeypatch.setattr(common, "_request", request)
+    assert upload.main(["--file", str(_make_file(tmp_path)), "--session", "gc-test-session",
+                        "--via", "adapter"]) == 1
+    captured = capsys.readouterr()
+    assert "failure_kind=invalid_path" in captured.err
+    assert json.loads(captured.out)["result"] == receipt
+
+
 @pytest.mark.parametrize(("via", "receipt"), [
     ("gc", {"Receipt": {"Delivered": False, "FailureKind": "auth",
                          "FileID": "F123"}}),

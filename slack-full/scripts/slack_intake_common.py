@@ -1024,6 +1024,8 @@ def upload_via_adapter(
 
     Bot scope ``files:write`` is required. When missing, the adapter
     returns ``{delivered: false, failure_kind: "auth", error: "missing_scope"}``.
+    Upload-root refusals are returned as ``failure_kind: "invalid_path"``
+    receipts so they cannot be mistaken for Slack authentication failures.
     """
     body: dict[str, Any] = {
         "timeout_seconds": 58,  # Leave response headroom inside the 60s direct timeout.
