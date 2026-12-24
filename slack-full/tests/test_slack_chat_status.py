@@ -8,9 +8,14 @@ collected-status structure and the rendered output.
 
 from __future__ import annotations
 
+import http.server
 import json
+import os
 import pathlib
+import subprocess
 import sys
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -192,12 +197,19 @@ def test_since_param_is_propagated_to_events_query(
         assert "limit=200" in url
 
 
+def _event_windows(captured: list[dict[str, Any]], event_type: str) -> list[str]:
+    """The ``since`` of each read of one event list, in call order."""
+    return [c["url"].partition("since=")[2] for c in captured
+            if f"type={event_type}&" in c["url"]]
+
+
 def test_default_window_is_bounded_to_one_week(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
     """The events endpoint walks newest-first and stops only at ``limit``
     matches. Slack traffic is rare enough that 50 matches are never reached,
     so an unbounded default read the whole event history and every archive
-    on every call, past the 30s client timeout (dr-1yk67)."""
+    on every call, past the 30s client timeout (dr-1yk67). Short windows go
+    first and an empty list is widened, never past a week (gp-o1422k)."""
     status_mod, common = _import_modules()
     fake, captured = _make_router({
         "/extmsg/adapters": {"items": []},
@@ -206,12 +218,209 @@ def test_default_window_is_bounded_to_one_week(
     })
     monkeypatch.setattr(common, "_request", fake)
 
-    assert status_mod.main([]) == 0
+    assert status_mod.main(["--json"]) == 0
 
-    event_urls = [c["url"] for c in captured if "/events?" in c["url"]]
-    assert len(event_urls) == 2
-    for url in event_urls:
-        assert "since=168h" in url
+    for event_type in ("extmsg.inbound", "extmsg.outbound"):
+        assert _event_windows(captured, event_type) == ["10m", "2h", "48h", "168h"]
+    events = json.loads(capsys.readouterr().out)["events"]
+    assert events["since"] == "168h"
+    assert events["windows"] == {"inbound": "168h", "outbound": "168h"}
+    assert events["not_widened"] == {}
+
+
+def test_a_full_short_window_is_not_widened(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    status_mod, common = _import_modules()
+    full = [{"ts": "t", "payload": {}}] * 2
+    fake, captured = _make_router({
+        "/extmsg/adapters": {"items": []},
+        "events?type=extmsg.inbound": full,
+        "events?type=extmsg.outbound": full,
+    })
+    monkeypatch.setattr(common, "_request", fake)
+
+    assert status_mod.main(["--limit", "2"]) == 0
+    out = capsys.readouterr().out
+
+    for event_type in ("extmsg.inbound", "extmsg.outbound"):
+        assert _event_windows(captured, event_type) == ["10m"]
+    assert "Events (10m):" in out
+    assert "not read" not in out
+
+
+def test_an_empty_short_window_is_widened_and_the_window_named(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """Each list widens on its own: a full one stops while the other goes on,
+    and the single ``since`` key claims only what both lists cover."""
+    status_mod, common = _import_modules()
+    fake, captured = _make_router({
+        "/extmsg/adapters": {"items": []},
+        "events?type=extmsg.inbound": [{"ts": "t", "payload": {}}],
+        "events?type=extmsg.outbound": [],
+        "events?type=extmsg.outbound&limit=1&since=48h": [{"ts": "t", "payload": {}}],
+    })
+    monkeypatch.setattr(common, "_request", fake)
+
+    assert status_mod.main(["--limit", "1"]) == 0
+    out = capsys.readouterr().out
+
+    assert _event_windows(captured, "extmsg.inbound") == ["10m"]
+    assert _event_windows(captured, "extmsg.outbound") == ["10m", "2h", "48h"]
+    assert "inbound:  1  (since 10m)" in out
+    assert "outbound: 1  (since 48h)" in out
+
+    assert status_mod.main(["--limit", "1", "--json"]) == 0
+    events = json.loads(capsys.readouterr().out)["events"]
+    assert events["since"] == "10m"
+    assert events["windows"] == {"inbound": "10m", "outbound": "48h"}
+
+
+def test_explicit_since_is_one_read_per_list(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    status_mod, common = _import_modules()
+    fake, captured = _make_router({
+        "/extmsg/adapters": {"items": []},
+        "events?type=extmsg.inbound": [],
+        "events?type=extmsg.outbound": [],
+    })
+    monkeypatch.setattr(common, "_request", fake)
+
+    assert status_mod.main(["--since", "168h", "--json"]) == 0
+
+    for event_type in ("extmsg.inbound", "extmsg.outbound"):
+        assert _event_windows(captured, event_type) == ["168h"]
+    events = json.loads(capsys.readouterr().out)["events"]
+    assert events["since"] == "168h" and events["not_widened"] == {}
+
+
+@pytest.fixture
+def stall():
+    """An event no read ever gets an answer past, released after the test."""
+    release = threading.Event()
+    yield release
+    release.set()
+
+
+def _stalling(fake, release: threading.Event, *needles: str):
+    def fake_request(method: str, url: str, body=None, **kwargs):
+        if any(needle in url for needle in needles):
+            release.wait(30)
+            raise AssertionError("released only at teardown")
+        return fake(method, url, body, **kwargs)
+    return fake_request
+
+
+def test_slow_event_reads_are_named_and_the_rest_is_printed(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+        stall: threading.Event) -> None:
+    status_mod, common = _import_modules()
+    fake, _ = _make_router({
+        "/extmsg/adapters": {"items": [{"provider": "slack", "account_id": "T0TESTWS"}]},
+        "/extmsg/bindings?session_id=gc-1": {"items": []},
+    })
+    monkeypatch.setattr(common, "_request", _stalling(fake, stall, "/events?"))
+
+    started = time.monotonic()
+    rc = status_mod.main(["--timeout", "0.3", "--session", "gc-1"])
+    elapsed = time.monotonic() - started
+    out = capsys.readouterr().out
+
+    assert rc == 2
+    assert elapsed < 5
+    assert "slack/T0TESTWS" in out and "bindings: (none)" in out
+    assert out.count("(UNREADABLE: timed out after 0.3s") == 2
+    assert "inbound:  0" not in out and "outbound: 0" not in out
+
+
+def test_a_wider_window_that_does_not_answer_keeps_the_narrow_one(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+        stall: threading.Event) -> None:
+    status_mod, common = _import_modules()
+    fake, _ = _make_router({
+        "/extmsg/adapters": {"items": []},
+        "events?type=extmsg.inbound": [],
+        "events?type=extmsg.outbound": [],
+    })
+    monkeypatch.setattr(common, "_request", _stalling(fake, stall, "since=2h"))
+
+    assert status_mod.main(["--timeout", "0.3", "--json"]) == 0
+    status = json.loads(capsys.readouterr().out)
+
+    assert status["unreadable"] == {}
+    assert status["events"]["since"] == "10m"
+    assert sorted(status["events"]["not_widened"]) == ["events.inbound", "events.outbound"]
+    assert "timed out" in status["events"]["not_widened"]["events.inbound"]
+
+
+def test_a_failed_wider_window_is_said_beside_the_count(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    status_mod, common = _import_modules()
+    fake, _ = _make_router({
+        "/extmsg/adapters": {"items": []},
+        "events?type=extmsg.inbound": [],
+        "events?type=extmsg.outbound": [],
+        "events?type=extmsg.inbound&limit=50&since=2h":
+            common.GCAPIError("events endpoint down"),
+    })
+    monkeypatch.setattr(common, "_request", fake)
+
+    assert status_mod.main([]) == 0
+    out = capsys.readouterr().out
+
+    assert "inbound:  0  (since 10m; wider window not read: events endpoint down)" in out
+    assert "outbound: 0  (since 168h)" in out
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_invalid_timeout_is_rejected(value: str) -> None:
+    status_mod, _common = _import_modules()
+    with pytest.raises(SystemExit):
+        status_mod.main(["--timeout", value])
+
+
+def test_the_command_exits_at_its_limit_with_a_fake_api(tmp_path: pathlib.Path) -> None:
+    """End to end, as a caller sees it: a real process against a local API
+    whose event reads never answer in time. The abandoned reads must not
+    keep the process alive."""
+    release = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if "/events?" in self.path:
+                release.wait(60)
+                return
+            body = json.dumps({"items": [
+                {"provider": "slack", "account_id": "T0TESTWS"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {
+        **os.environ,
+        "GC_API_BASE_URL": f"http://127.0.0.1:{server.server_port}",
+        "GC_SLACK_ADAPTER_ENV": str(tmp_path / "none"),
+    }
+    try:
+        run = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "slack_chat_status.py"),
+             "--json", "--timeout", "1"],
+            env=env, capture_output=True, text=True, timeout=30)
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+
+    assert run.returncode == 2, run.stderr
+    status = json.loads(run.stdout)
+    assert status["adapters"] == [{"provider": "slack", "account_id": "T0TESTWS"}]
+    assert sorted(status["unreadable"]) == ["events.inbound", "events.outbound"]
 
 
 def test_empty_since_reads_the_full_history(
@@ -353,8 +562,8 @@ def test_one_unreadable_section_does_not_suppress_the_readable_ones(
         monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
     """The shape of the outage this bead was filed for.
 
-    collect_status reads adapters, then inbound events, then outbound
-    events, then bindings. On 2026-09-18 the inbound events read raised
+    collect_status then read adapters, inbound events, outbound events
+    and bindings one after another. On 2026-09-18 the inbound events read raised
     out of the process: the adapters result was already in hand, the
     bindings read never happened, and neither was rendered. The report
     confirms the bindings endpoint was healthy, so a lead spent a

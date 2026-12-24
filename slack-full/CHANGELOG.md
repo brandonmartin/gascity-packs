@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `gc slack status` reads adapters, both event lists and bindings at the
+  same time, under one limit for the whole command (`--timeout`, default 20
+  seconds). The reads used to run one after another with 30 seconds each
+  and print only at the end, so a slow events API looked like a hang to a
+  caller with a 50 to 60 second limit. Without `--since`, each event list
+  now tries `10m`, `2h`, `48h`, then `168h` while fewer than `--limit`
+  events match and time is left. `events.since` names the narrowest window
+  really read (it was always `168h`); the new `events.windows` and
+  `events.not_widened` keys give each list's own. An explicit `--since` is
+  read once, as before. (`gp-o1422k`)
+
 ### Added
 
 - `gc slack upload --conversation-id` accepts a named channel and optional

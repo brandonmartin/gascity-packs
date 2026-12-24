@@ -77,11 +77,18 @@ Implemented:
       ID (no session binding required; useful for one-shot ops posts)
 - [x] `gc slack status` — read-only diagnostics (adapters, bindings,
       recent traffic). `--session SID` for one-session detail,
-      `--since 5m` for a time window (default `168h`; `--since ''`
-      reads the full history), `--json` for scripting. Exits 0
-      when every section was read, 2 when any section could not be;
-      an unreadable section is marked `(UNREADABLE: <reason>)` rather
-      than being shown as empty, and the readable sections still print.
+      `--since 5m` for a time window, read as given (`--since ''`
+      reads the full history), `--json` for scripting. Without
+      `--since`, each event list tries `10m`, `2h`, `48h`, then `168h`
+      while fewer than `--limit` events match and time is left, and the
+      output names the window really read. The reads run at the same
+      time under one `--timeout` (default 20 seconds) for the whole
+      command. Exits 0 when every section was read, 2 when any section
+      could not be; an unreadable section is marked
+      `(UNREADABLE: <reason>)` rather than being shown as empty, and the
+      readable sections still print. A wider window that did not answer
+      does not make a section unreadable: the narrower result prints
+      with its window.
 - [x] `gc slack react` — add an emoji reaction to a Slack message
 - [x] `gc slack identity` — register/unregister a per-session
       `chat:write.customize` identity (display name + icon) so each

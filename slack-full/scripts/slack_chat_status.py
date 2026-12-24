@@ -11,6 +11,10 @@ Replaces the curl-jq one-liners that pile up while debugging:
 Default output is a human-readable summary. ``--json`` prints the same
 data as a single object for scripting. ``--session`` narrows the
 binding + recent-activity views to one session.
+
+The reads run at the same time under one ``--timeout`` for the whole
+command. Without ``--since`` each event list starts with a short window
+and widens while time is left; the output names the window really read.
 """
 
 from __future__ import annotations
@@ -18,9 +22,18 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from typing import Any
+import threading
+import time
+from typing import Any, Callable
 
 import slack_intake_common as common
+
+# Well below the 50 to 60 s a caller usually allows: a command that is killed
+# from outside prints nothing, not even why it could not read.
+_DEFAULT_TIMEOUT_S = 20.0
+
+# Event windows tried in order when --since is not given.
+_DEFAULT_WINDOWS = (*common._INBOUND_SCAN_WINDOWS, "168h")
 
 
 # Every read below returns (items, error). Returning a bare [] for both "the
@@ -44,44 +57,112 @@ def _read(fetch) -> tuple[list[dict[str, Any]], str]:
     return list(items), ""
 
 
-def _events(event_type: str, limit: int, since: str) -> tuple[list[dict[str, Any]], str]:
-    """Fetch a slice of events. Returns (items, "") or ([], reason unreadable)."""
-    qs = [f"type={event_type}", f"limit={limit}"]
-    if since:
-        qs.append(f"since={since}")
-    url = f"{common.gc_api_base()}/v0/city/{common.gc_city_name()}/events?" + "&".join(qs)
-    return _read(lambda: common._request("GET", url, csrf=False))
+class _Reader(threading.Thread):
+    """One section's reads, on a thread the command is free to leave behind.
+
+    ``windows`` are read in order until one returns ``limit`` items, the
+    deadline passes or a read fails. ``answer`` keeps the widest read that
+    succeeded, so a wider read that does not finish costs only the widening.
+    The thread is a daemon: a socket timeout bounds each socket operation,
+    not the whole read, so only leaving the thread bounds the command.
+    """
+
+    def __init__(self, url_for: Callable[[Any], str], *, windows: tuple,
+                 limit: int, deadline: float, timeout: float) -> None:
+        super().__init__(daemon=True)
+        self._url_for = url_for
+        self._windows = windows
+        self._limit = limit
+        self._deadline = deadline
+        self._timeout = timeout
+        self.answer: tuple[list[dict[str, Any]], Any] | None = None
+        self.error = ""
+        self.finished = False
+        self.start()
+
+    def run(self) -> None:
+        try:
+            for window in self._windows:
+                url = self._url_for(window)
+                items, error = _read(lambda: common._request(
+                    "GET", url, csrf=False, timeout=self._timeout))
+                if error:
+                    self.error = error
+                    break
+                self.answer = (items, window)
+                # A full slice is already the newest ``limit`` events; a wider
+                # window would only return them again.
+                if len(items) >= self._limit or time.monotonic() >= self._deadline:
+                    break
+        except Exception as exc:  # reported as unreadable, never lost in a thread
+            self.error = f"{type(exc).__name__}: {exc}"
+        self.finished = True
+
+    def result(self) -> tuple[tuple[list[dict[str, Any]], Any] | None, str]:
+        """Wait up to the deadline. Returns (answer or None, why it stopped)."""
+        self.join(max(0.0, self._deadline - time.monotonic()))
+        finished = self.finished  # read first: once set, the rest is final
+        answer, error = self.answer, self.error
+        if not finished or not error:
+            error = (f"timed out after {self._timeout:g}s "
+                     "(--timeout bounds the whole command)")
+        return answer, error
 
 
-def _adapters() -> tuple[list[dict[str, Any]], str]:
-    return _read(lambda: common.gc_get("/extmsg/adapters"))
+def collect_status(*, session: str, since: str | None, limit: int,
+                   timeout: float = _DEFAULT_TIMEOUT_S) -> dict[str, Any]:
+    """Gather the read-only state used by both human and JSON renderers.
 
+    ``since=None`` widens through _DEFAULT_WINDOWS; any string, including
+    "" for the full history, is read exactly as given.
+    """
+    deadline = time.monotonic() + timeout
+    city = f"{common.gc_api_base()}/v0/city/{common.gc_city_name()}"
+    windows = _DEFAULT_WINDOWS if since is None else (since,)
 
-def _bindings_for_session(session_id: str) -> tuple[list[dict[str, Any]], str]:
-    return _read(lambda: common.gc_get(f"/extmsg/bindings?session_id={session_id}"))
+    def _reader(url_for: Callable[[Any], str], read_windows: tuple = (None,)) -> _Reader:
+        return _Reader(url_for, windows=read_windows, limit=limit,
+                       deadline=deadline, timeout=timeout)
 
+    def _events(event_type: str) -> _Reader:
+        def url_for(window: str) -> str:
+            qs = [f"type={event_type}", f"limit={limit}"]
+            if window:
+                qs.append(f"since={window}")
+            return f"{city}/events?" + "&".join(qs)
+        return _reader(url_for, windows)
 
-def collect_status(*, session: str, since: str, limit: int) -> dict[str, Any]:
-    """Gather the read-only state used by both human and JSON renderers."""
+    # All reads start before any is waited for, and each is recorded on its
+    # own, so one endpoint that cannot answer costs its own line and nothing
+    # else (dr-3lhmr, gp-o1422k).
+    readers = {
+        "adapters": _reader(lambda _: f"{city}/extmsg/adapters"),
+        "events.inbound": _events("extmsg.inbound"),
+        "events.outbound": _events("extmsg.outbound"),
+    }
+    if session:
+        readers["bindings"] = _reader(
+            lambda _: f"{city}/extmsg/bindings?session_id={session}")
+
+    sections: dict[str, list[dict[str, Any]]] = {}
     unreadable: dict[str, str] = {}
+    read_windows: dict[str, str | None] = {}
+    not_widened: dict[str, str] = {}
+    for name, reader in readers.items():
+        answer, stopped = reader.result()
+        if answer is None:
+            sections[name] = []
+            unreadable[name] = stopped
+            continue
+        sections[name], window = answer
+        if not name.startswith("events."):
+            continue
+        read_windows[name.removeprefix("events.")] = window or None
+        if since is None and window != windows[-1] and len(sections[name]) < limit:
+            not_widened[name] = stopped
 
-    def _section(name: str, result: tuple[list[dict[str, Any]], str]) -> list[dict[str, Any]]:
-        items, error = result
-        if error:
-            unreadable[name] = error
-        return items
-
-    # Each section is read and recorded independently, so one endpoint that
-    # cannot answer costs its own line and nothing else. Before dr-3lhmr the
-    # events read raised straight out of here: the adapters result was already
-    # in hand, the bindings read below was never reached, and the caller saw a
-    # traceback instead of either. Note the order -- adapters, inbound,
-    # outbound, bindings -- since it decides which sections a mid-walk failure
-    # discards and which it never attempts.
-    adapters = _section("adapters", _adapters())
-    inbound = _section("events.inbound", _events("extmsg.inbound", limit, since))
-    outbound = _section("events.outbound", _events("extmsg.outbound", limit, since))
-
+    inbound = sections["events.inbound"]
+    outbound = sections["events.outbound"]
     if session:
         inbound = [
             e for e in inbound
@@ -91,16 +172,22 @@ def collect_status(*, session: str, since: str, limit: int) -> dict[str, Any]:
             e for e in outbound
             if (e.get("payload") or {}).get("session") == session
         ]
-        bindings = _section("bindings", _bindings_for_session(session))
+
+    if since is None:
+        # The narrowest window read, so the one key never claims more than
+        # either list covers; ``windows`` has each list's own.
+        shown = min(read_windows.values(), key=windows.index, default=None)
     else:
-        bindings = []
+        shown = since or None
 
     return {
-        "adapters": adapters,
+        "adapters": sections["adapters"],
         "session": session,
-        "bindings": bindings,
+        "bindings": sections.get("bindings", []),
         "events": {
-            "since": since or None,
+            "since": shown,
+            "windows": read_windows,
+            "not_widened": not_widened,
             "limit": limit,
             "inbound": inbound,
             "outbound": outbound,
@@ -141,15 +228,28 @@ def format_status(status: dict[str, Any]) -> str:
     events = status["events"]
     inbound = events["inbound"]
     outbound = events["outbound"]
-    window = events["since"] or f"last {events['limit']}"
+    windows = events["windows"]
+    distinct = set(windows.values())
     lines.append("")
-    lines.append(f"Events ({window}):")
+    if len(distinct) == 1:
+        window = distinct.pop() or f"last {events['limit']}"
+        lines.append(f"Events ({window}):")
+    else:
+        lines.append("Events:")
     for label, key, items in (("inbound: ", "events.inbound", inbound),
                               ("outbound:", "events.outbound", outbound)):
         if key in unreadable:
             lines.append(f"  {label} (UNREADABLE: {unreadable[key]})")
         else:
-            lines.append(f"  {label} {len(items)}")
+            line = f"  {label} {len(items)}"
+            notes = []
+            if len(set(windows.values())) > 1:
+                notes.append(f"since {windows[key.removeprefix('events.')]}")
+            if key in events["not_widened"]:
+                notes.append(f"wider window not read: {events['not_widened'][key]}")
+            if notes:
+                line += f"  ({'; '.join(notes)})"
+            lines.append(line)
 
     if status["session"]:
         lines.append("")
@@ -194,9 +294,14 @@ def main(argv: list[str]) -> int:
     # Bounded by default: the events endpoint walks newest-first and stops only
     # at --limit matches, which rare Slack traffic never reaches, so an empty
     # window read the whole history and every archive past the client timeout.
-    parser.add_argument("--since", default="168h",
-                        help="Event window (e.g. 5m, 1h). Default: 168h. "
-                             "Pass --since '' to read the full history.")
+    parser.add_argument("--since", default=None,
+                        help="Event window (e.g. 5m, 1h), read as given. "
+                             f"Default: try {', '.join(_DEFAULT_WINDOWS)} in turn "
+                             "while fewer than --limit events match and time is "
+                             "left. Pass --since '' to read the full history.")
+    parser.add_argument("--timeout", type=float, default=_DEFAULT_TIMEOUT_S,
+                        help="Seconds for all reads together. What has not answered "
+                             f"is reported as unreadable. Default: {_DEFAULT_TIMEOUT_S:g}")
     parser.add_argument("--limit", type=int, default=50,
                         help="Max events to scan per direction. Default: 50")
     parser.add_argument("--json", dest="as_json", action="store_true",
@@ -205,12 +310,15 @@ def main(argv: list[str]) -> int:
 
     if args.limit < 1:
         raise SystemExit("--limit must be a positive integer")
+    if not 0 < args.timeout <= 3600:  # also refuses nan
+        raise SystemExit("--timeout must be more than 0 and at most 3600 seconds")
 
     try:
         status = collect_status(
             session=args.session.strip(),
-            since=args.since.strip(),
+            since=None if args.since is None else args.since.strip(),
             limit=args.limit,
+            timeout=args.timeout,
         )
     except common.GCAPIError as exc:
         raise SystemExit(str(exc)) from exc
