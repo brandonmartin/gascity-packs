@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 
 const (
 	registrationWaitLimit     = 10 * time.Minute
+	registrationRequestLimit  = 10 * time.Second
 	registrationRetryInterval = 2500 * time.Millisecond
 	registrationLogInterval   = time.Minute
 )
@@ -33,7 +35,18 @@ func (e *registrationError) Error() string {
 }
 
 func retryableRegistrationError(err error) bool {
-	if errors.Is(err, syscall.ECONNREFUSED) {
+	// A bad hostname is a configuration failure, including a DNS timeout.
+	// A certificate rejection also falls through as a permanent error.
+	var dns *net.DNSError
+	if errors.As(err, &dns) {
+		return false
+	}
+	var transport net.Error
+	if errors.As(err, &transport) && transport.Timeout() {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	var response *registrationError
@@ -70,7 +83,7 @@ func retryableRegistrationError(err error) bool {
 // One deadline covers requests, body reads and sleeps. Signal cancellation is
 // passed into the request too, so even a server that never replies cannot keep
 // the process alive after SIGTERM. Timings are arguments for short offline tests.
-func waitForRegistration(ctx context.Context, cfg config, limit, interval, logInterval time.Duration) error {
+func waitForRegistration(ctx context.Context, cfg config, limit, requestLimit, interval, logInterval time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	started := time.Now()
@@ -81,7 +94,7 @@ func waitForRegistration(ctx context.Context, cfg config, limit, interval, logIn
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("registration wait ended: %w (last response: %v)", err, last)
 		}
-		err := registerAdapterContext(ctx, cfg)
+		err := registerAdapterContext(ctx, cfg, requestLimit)
 		if ctx.Err() != nil {
 			return fmt.Errorf("registration wait ended: %w (last response: %v)", ctx.Err(), last)
 		}

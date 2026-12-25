@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -45,7 +46,7 @@ func TestRegistrationRetryContract(t *testing.T) {
 			}))
 			defer gc.Close()
 			cfg := config{gcAPIBase: gc.URL, cityName: "demo"}
-			if err := waitForRegistration(context.Background(), cfg, time.Second, time.Millisecond, time.Minute); err != nil {
+			if err := waitForRegistration(context.Background(), cfg, time.Second, registrationRequestLimit, time.Millisecond, time.Minute); err != nil {
 				t.Fatal(err)
 			}
 			if got := int(calls.Load()); got != tc.failures+1 {
@@ -74,7 +75,7 @@ func TestRegistrationRejectsOtherErrorsImmediately(t *testing.T) {
 				_, _ = io.WriteString(w, tc.body)
 			}))
 			defer gc.Close()
-			err := waitForRegistration(context.Background(), config{gcAPIBase: gc.URL}, time.Second, time.Millisecond, time.Minute)
+			err := waitForRegistration(context.Background(), config{gcAPIBase: gc.URL}, time.Second, registrationRequestLimit, time.Millisecond, time.Minute)
 			if err == nil || !strings.Contains(err.Error(), tc.body) || calls.Load() != 1 {
 				t.Fatalf("error=%v calls=%d, want one failed attempt with original response", err, calls.Load())
 			}
@@ -85,6 +86,55 @@ func TestRegistrationRejectsOtherErrorsImmediately(t *testing.T) {
 	}
 	if !retryableRegistrationError(fmt.Errorf("dial: %w", syscall.ECONNREFUSED)) {
 		t.Fatal("wrapped ECONNREFUSED must be retryable")
+	}
+	for _, err := range []error{
+		&net.DNSError{Err: "no such host", IsNotFound: true},
+		&net.DNSError{Err: "DNS timeout", IsTimeout: true},
+		fmt.Errorf("tls: %w", x509.UnknownAuthorityError{}),
+	} {
+		if retryableRegistrationError(err) {
+			t.Fatalf("configuration error classified as retryable: %v", err)
+		}
+	}
+}
+
+func TestRegistrationTransientTransportFailures(t *testing.T) {
+	for _, failure := range []string{"timeout", "eof", "reset"} {
+		t.Run(failure, func(t *testing.T) {
+			var calls atomic.Int32
+			failures := int32(2)
+			if failure == "timeout" {
+				failures = 1
+			}
+			gc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				_, _ = io.Copy(io.Discard, r.Body)
+				if n <= failures {
+					if failure == "timeout" {
+						// Longer than one request's limit, shorter than the total
+						// registration budget. A subsequent request succeeds.
+						time.Sleep(100 * time.Millisecond)
+					} else {
+						conn, _, err := w.(http.Hijacker).Hijack()
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						if failure == "reset" {
+							_ = conn.(*net.TCPConn).SetLinger(0)
+						}
+						_ = conn.Close()
+						return
+					}
+				}
+				w.WriteHeader(200)
+			}))
+			defer gc.Close()
+			err := waitForRegistration(context.Background(), config{gcAPIBase: gc.URL}, time.Second, 20*time.Millisecond, time.Millisecond, time.Minute)
+			if err != nil || calls.Load() != failures+1 {
+				t.Fatalf("%s: error=%v calls=%d", failure, err, calls.Load())
+			}
+		})
 	}
 }
 
@@ -99,7 +149,7 @@ func TestRegistrationDeadlineAndProgress(t *testing.T) {
 	}))
 	defer gc.Close()
 	start := time.Now()
-	err := waitForRegistration(context.Background(), config{gcAPIBase: gc.URL}, 60*time.Millisecond, 5*time.Millisecond, 20*time.Millisecond)
+	err := waitForRegistration(context.Background(), config{gcAPIBase: gc.URL}, 60*time.Millisecond, registrationRequestLimit, 5*time.Millisecond, 20*time.Millisecond)
 	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "city_starting: last answer") {
 		t.Fatalf("lost deadline or last response: %v", err)
 	}
@@ -132,7 +182,7 @@ func TestRegistrationCancellationInterruptsRequestAndSleep(t *testing.T) {
 				time.AfterFunc(20*time.Millisecond, cancel)
 			}
 			start := time.Now()
-			err := waitForRegistration(ctx, config{gcAPIBase: gc.URL}, time.Minute, time.Minute, time.Minute)
+			err := waitForRegistration(ctx, config{gcAPIBase: gc.URL}, time.Minute, registrationRequestLimit, time.Minute, time.Minute)
 			if !errors.Is(err, context.Canceled) || time.Since(start) > time.Second {
 				t.Fatalf("cancellation: %v after %s", err, time.Since(start))
 			}
@@ -281,7 +331,8 @@ func TestRegistrationProcessFatalAndTimeout(t *testing.T) {
 
 func TestRegistrationProcessConnectionRefusedThenRecovery(t *testing.T) {
 	address := unusedAddress(t)
-	cmd, socket, done := startAdapter(t, unusedAddress(t), "REGISTER_ON_START=true", "GC_API_BASE_URL=http://"+address)
+	publicAddress := unusedAddress(t)
+	cmd, socket, done := startAdapter(t, publicAddress, "REGISTER_ON_START=true", "GC_API_BASE_URL=http://"+address)
 	awaitHealth(t, socket, "registered=waiting")
 	// Ensure an actual refused connection was observed before opening fake gc.
 	deadline := time.Now().Add(time.Second)
@@ -322,6 +373,23 @@ func TestRegistrationProcessConnectionRefusedThenRecovery(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("ready after recovery: %d", resp.StatusCode)
 	}
+	publicClient := &http.Client{Timeout: time.Second}
+	for _, path := range []string{"/readyz", "/healthz"} {
+		resp, err := publicClient.Get("http://" + publicAddress + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		want := 200
+		if path == "/readyz" {
+			want = 404
+		}
+		if resp.StatusCode != want || strings.Contains(string(body), "registered=") || strings.Contains(string(body), "public_listener=") {
+			t.Fatalf("public startup state leak at %s: %d %s", path, resp.StatusCode, body)
+		}
+	}
+	publicClient.CloseIdleConnections()
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}

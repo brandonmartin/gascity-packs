@@ -12,10 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The adapter opens its internal liveness listener before registering with gc
   and waits through city startup (503 `city_starting`, 404 `city-not-found`, or
-  connection refused), retrying every 2.5 seconds under `REGISTER_WAIT_TIMEOUT`
-  (default `10m`). SIGTERM interrupts the wait; other errors fail immediately.
-  `/healthz` stays 200 with `registered=waiting|yes`; `/readyz` returns 503 until
-  registration succeeds and the public listener is bound. Public HTTP intake
+  connection refused/reset, request timeout or EOF), retrying every 2.5 seconds
+  under `REGISTER_WAIT_TIMEOUT` (default `10m`). SIGTERM interrupts the wait;
+  other errors fail immediately. Internal `/healthz` stays 200 with
+  `registered=waiting|yes`; internal `/readyz` returns 503 until registration
+  succeeds and the public listener is bound. Public HTTP intake
   and Socket Mode start only after registration, preserving Slack's pending
   events. Internal operations return 503 while waiting. (`gp-6b6om4`)
 

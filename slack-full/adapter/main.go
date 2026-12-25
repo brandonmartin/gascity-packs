@@ -1361,8 +1361,7 @@ func run(waitLimit time.Duration) {
 	publicMux.HandleFunc("/slack/interactions", handleSlackInteractions(cfg, channelMapReg, rigMapReg))
 	registerOAuthHandlers(publicMux, cfg, appsReg)
 	readiness := &startupReadiness{socketMode: cfg.socketMode()}
-	publicMux.HandleFunc("/healthz", readiness.health)
-	publicMux.HandleFunc("/readyz", readiness.ready)
+	publicMux.HandleFunc("/healthz", handleHealthz)
 	publicMux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	})
@@ -1419,7 +1418,7 @@ func run(waitLimit time.Duration) {
 	}()
 
 	if cfg.registerOnStart {
-		if err := waitForRegistration(stopCtx, cfg, cfg.registerWaitTimeout, registrationRetryInterval, registrationLogInterval); err != nil {
+		if err := waitForRegistration(stopCtx, cfg, cfg.registerWaitTimeout, registrationRequestLimit, registrationRetryInterval, registrationLogInterval); err != nil {
 			if errors.Is(err, context.Canceled) {
 				log.Print("shutting down while waiting for gc registration")
 				return
@@ -1555,10 +1554,10 @@ func listenUDS(path string) (net.Listener, error) {
 }
 
 func registerAdapter(cfg config) error {
-	return registerAdapterContext(context.Background(), cfg)
+	return registerAdapterContext(context.Background(), cfg, registrationRequestLimit)
 }
 
-func registerAdapterContext(ctx context.Context, cfg config) error {
+func registerAdapterContext(ctx context.Context, cfg config, requestLimit time.Duration) error {
 	body, _ := json.Marshal(adapterRegisterRequest{
 		Provider:    cfg.provider,
 		AccountID:   cfg.accountID,
@@ -1600,7 +1599,7 @@ func registerAdapterContext(ctx context.Context, cfg config) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-GC-Request", "gc-slack-adapter")
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: requestLimit}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

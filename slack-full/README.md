@@ -403,27 +403,33 @@ When `GC_SERVICE_SOCKET` is set, the adapter:
 The internal listener opens before adapter registration. Registration retries
 every 2.5 seconds for up to `REGISTER_WAIT_TIMEOUT` (default `10m`) when gc
 returns 503 `city_starting`, 404 `city-not-found` (including the older
-`not_found: city not found or not running` response), or refuses the connection.
+`not_found: city not found or not running` response), refuses or resets the
+connection, times out a request, or closes before answering (EOF). Each
+request has a 10-second limit inside the total registration budget; retrying
+registration is safe because gc replaces the adapter with the same identity.
 Other errors, including authentication failures and unrelated 404s, fail at
-once. The limit covers HTTP requests and waits together; expiry exits with the
-last response. SIGTERM interrupts both a wait and an in-flight request.
+once, as do wrong hostnames and certificate rejections. The limit covers HTTP
+requests and waits together; expiry exits with the last response. SIGTERM
+interrupts both a wait and an in-flight request.
 Logs announce the wait once, report progress once per minute, and record
 successful registration once.
 
-`/healthz` is a **liveness** probe: HTTP 200 with `registered=waiting` or
+Internal `/healthz` is a **liveness** probe: HTTP 200 with `registered=waiting` or
 `registered=yes`, and `public_listener=waiting` or `public_listener=bound`.
 gc's `proxy_process` startup probe reads only the status code and requires a
 successful probe within five seconds. Keeping this endpoint live lets gc finish
 starting without repeatedly killing the waiting adapter. Consequently the
 service list's `ready` state alone does not prove Slack intake is ready.
 
-Smoke tests should also check `/readyz`, available on the same internal socket
+Smoke tests should also check `/readyz`, available only on the internal socket
 or via gc's `/svc/slack/readyz` proxy. It returns 503 with a short reason until
 registration succeeds and the public port is bound, then 200. With Socket Mode
 configured, its body also reports `socket=connecting` or `socket=connected`;
 the socket state is informational and does not gate readiness. gc-swap needs
 this stronger probe in addition to the service state. A skipped registration
 (`REGISTER_ON_START=false`, for diagnostics) counts as complete.
+The public `/healthz` keeps its previous output without registration or public
+listener status; public `/readyz` is not served.
 
 Until registration succeeds, the public listener and Socket Mode do not open.
 Slack retains unconfirmed events for redelivery; the adapter cannot acknowledge
