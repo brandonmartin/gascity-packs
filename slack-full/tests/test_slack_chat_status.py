@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -466,6 +467,75 @@ def test_event_counts_include_both_directions(
     assert "Recent activity:" in out
     assert "C0X" in out
     assert "C0Y" in out
+
+
+@pytest.mark.parametrize("newest_first", [False, True],
+                         ids=["oldest-first", "newest-first"])
+def test_recent_activity_uses_newest_five_in_either_event_order(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+        newest_first: bool) -> None:
+    status_mod, common = _import_modules()
+    today_midnight = datetime.now(timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    yesterday_midnight = today_midnight - timedelta(days=1)
+    inbound_times = [
+        yesterday_midnight + timedelta(hours=23, minutes=30),
+        yesterday_midnight + timedelta(hours=23, minutes=45),
+        yesterday_midnight + timedelta(hours=23, minutes=59),
+        today_midnight,
+        today_midnight + timedelta(minutes=1),
+        today_midnight + timedelta(minutes=2),
+        today_midnight + timedelta(minutes=3),
+    ]
+    outbound_times = [today_midnight + timedelta(seconds=30 + 20 * i)
+                      for i in range(7)]
+
+    def make_events(prefix: str, times: list[datetime]) -> list[dict[str, Any]]:
+        events = []
+        for index, timestamp in enumerate(times):
+            time_field = ("ts", "emitted_at", "created_at")[index % 3]
+            events.append({
+                time_field: timestamp.isoformat().replace("+00:00", "Z"),
+                "payload": {"conversation_id": f"{prefix}{index}"},
+            })
+        return events
+
+    inbound = make_events("IN", inbound_times)
+    outbound = make_events("OUT", outbound_times)
+    if newest_first:
+        inbound.reverse()
+        outbound.reverse()
+
+    fake, _ = _make_router({
+        "/extmsg/adapters": {"items": []},
+        "events?type=extmsg.inbound": inbound,
+        "events?type=extmsg.outbound": outbound,
+    })
+    monkeypatch.setattr(common, "_request", fake)
+
+    assert status_mod.main(["--limit", "7"]) == 0
+    out = capsys.readouterr().out
+
+    for prefix in ("IN", "OUT"):
+        assert f"{prefix}0" not in out
+        assert f"{prefix}1" not in out
+        for index in range(2, 7):
+            assert f"{prefix}{index}" in out
+
+    recent_lines = out.split("Recent activity:\n", 1)[1].splitlines()
+    expected = [
+        "IN2", "IN3", "IN4", "OUT2", "OUT3", "OUT4",
+        "IN5", "OUT5", "OUT6", "IN6",
+    ]
+    identifiers = []
+    for line in recent_lines:
+        found = next((name for name in expected if name in line), None)
+        assert found is not None
+        identifiers.append(found)
+    assert identifiers == expected
+    assert f"{yesterday_midnight.date().isoformat()} 23:59:00" in out
+    assert "00:00:00" in out
+    assert f"{today_midnight.date().isoformat()} 00:00:00" not in out
 
 
 def test_session_filter_narrows_recent_activity(

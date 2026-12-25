@@ -24,6 +24,7 @@ import json
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 import slack_intake_common as common
@@ -196,15 +197,44 @@ def collect_status(*, session: str, since: str | None, limit: int,
     }
 
 
+def _event_time(evt: dict[str, Any]) -> datetime | None:
+    """Return an event's timestamp normalized to UTC, when available."""
+    for field in ("ts", "emitted_at", "created_at"):
+        value = evt.get(field)
+        if not isinstance(value, str) or not value:
+            continue
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    return None
+
+
+def _event_sort_key(evt: dict[str, Any]) -> datetime:
+    """Sort parseable events by timestamp; keep undated events first."""
+    return _event_time(evt) or datetime.min.replace(tzinfo=timezone.utc)
+
+
 def _fmt_event(direction: str, evt: dict[str, Any]) -> str:
     payload = evt.get("payload") or {}
-    ts = (evt.get("ts") or evt.get("emitted_at") or evt.get("created_at") or "")[11:19]
+    event_time = _event_time(evt)
+    if event_time is None:
+        raw_time = next((evt.get(field) for field in ("ts", "emitted_at", "created_at")
+                         if isinstance(evt.get(field), str) and evt.get(field)), "")
+        timestamp = raw_time[11:19]
+    elif event_time.date() != datetime.now(timezone.utc).date():
+        timestamp = event_time.strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        timestamp = event_time.strftime("%H:%M:%S")
     conv = payload.get("conversation_id") or "?"
     if direction == "in":
         target = payload.get("target_session") or payload.get("actor") or "?"
-        return f"in   {ts:>8}  {conv}  → {target}"
+        return f"in   {timestamp:>19}  {conv}  → {target}"
     target = payload.get("session") or evt.get("subject") or "?"
-    return f"out  {ts:>8}  {conv}  ← {target}"
+    return f"out  {timestamp:>19}  {conv}  ← {target}"
 
 
 def format_status(status: dict[str, Any]) -> str:
@@ -269,13 +299,11 @@ def format_status(status: dict[str, Any]) -> str:
                 lines.append(f"    {cid}  kind={kind}  status={bstatus}")
 
     recent = []
-    for evt in inbound[-5:]:
+    for evt in sorted(inbound, key=_event_sort_key)[-5:]:
         recent.append(("in", evt))
-    for evt in outbound[-5:]:
+    for evt in sorted(outbound, key=_event_sort_key)[-5:]:
         recent.append(("out", evt))
-    recent.sort(key=lambda pair: pair[1].get("ts")
-                or pair[1].get("emitted_at")
-                or pair[1].get("created_at") or "")
+    recent.sort(key=lambda pair: _event_sort_key(pair[1]))
     if recent:
         lines.append("")
         lines.append("Recent activity:")
