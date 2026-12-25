@@ -108,6 +108,8 @@
 //   - REGISTER_ON_START            Default "true". Set "false" to skip
 //     /extmsg/adapters self-registration (used
 //     by tests + diagnostics).
+//   - REGISTER_WAIT_TIMEOUT        Default "10m". Positive Go duration bounding
+//     registration retries while gc starts.
 //   - HANDLE_PREFIX                Default "@". Leading address token
 //     recognized on inbound messages for
 //     keyword routing (e.g. "@name: text").
@@ -218,7 +220,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -334,8 +335,9 @@ type config struct {
 	// (event_dedup.go). main() wires one cache shared by /slack/events and
 	// Socket Mode; nil (every unit test that builds a config by hand)
 	// disables it.
-	eventDedup      *inboundEventDedup
-	registerOnStart bool
+	eventDedup          *inboundEventDedup
+	registerOnStart     bool
+	registerWaitTimeout time.Duration
 	// identityStorePath is the JSON file backing the per-session Slack
 	// identity registry (chat:write.customize username/avatar overrides).
 	// Persisted so adapter restarts don't strip identity from running
@@ -620,6 +622,11 @@ func loadConfigFromEnv(getenv func(string) string) (config, error) {
 		handleAliasStorePath: envOrFn("HANDLE_ALIAS_STORE_PATH", "/tmp/gc-slack-adapter/handle-aliases.json"),
 		inboundFileStore:     envOrFn("INBOUND_FILE_STORE", "/tmp/gc-slack-adapter/inbound"),
 		fileUploadRoot:       getenv("FILE_UPLOAD_ROOT"),
+	}
+	var err error
+	cfg.registerWaitTimeout, err = time.ParseDuration(envOrFn("REGISTER_WAIT_TIMEOUT", registrationWaitLimit.String()))
+	if err != nil || cfg.registerWaitTimeout <= 0 {
+		return config{}, fmt.Errorf("REGISTER_WAIT_TIMEOUT must be a positive duration (for example 10m)")
 	}
 
 	// channelMappingPath default: prefer the city-rooted path when
@@ -1172,6 +1179,8 @@ type slackMessageEvent struct {
 func main() { run(listenerWaitLimit) }
 
 func run(waitLimit time.Duration) {
+	stopCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
 	cfg, err := loadConfig()
 	if err != nil {
 		log.Fatalf("config: %v", err)
@@ -1351,7 +1360,9 @@ func run(waitLimit time.Duration) {
 	publicMux.HandleFunc("/slack/events", handleSlackEvents(cfg, aliasReg, threadReg, roomLaunchReg, subteamAliases, threadHandleSticky))
 	publicMux.HandleFunc("/slack/interactions", handleSlackInteractions(cfg, channelMapReg, rigMapReg))
 	registerOAuthHandlers(publicMux, cfg, appsReg)
-	publicMux.HandleFunc("/healthz", handleHealthz)
+	readiness := &startupReadiness{socketMode: cfg.socketMode()}
+	publicMux.HandleFunc("/healthz", readiness.health)
+	publicMux.HandleFunc("/readyz", readiness.ready)
 	publicMux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	})
@@ -1376,15 +1387,8 @@ func run(waitLimit time.Duration) {
 		internalMux.HandleFunc("/internal/company/redrive", cfg.companyGateway.handleCompanyRedrive)
 		internalMux.HandleFunc("/internal/company/redact", cfg.companyGateway.handleCompanyRedact)
 	}
-	var publicBound atomic.Bool
-	internalMux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		handleHealthz(w, r)
-		if publicBound.Load() {
-			_, _ = io.WriteString(w, "public_listener=bound\n")
-		} else {
-			_, _ = io.WriteString(w, "public_listener=waiting\n")
-		}
-	})
+	internalMux.HandleFunc("/healthz", readiness.health)
+	internalMux.HandleFunc("/readyz", readiness.ready)
 
 	publicSrv := &http.Server{
 		Addr:              cfg.publicListen,
@@ -1392,23 +1396,40 @@ func run(waitLimit time.Duration) {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	internalSrv := &http.Server{
-		Handler:           internalMux,
+		Handler:           readiness.gate(internalMux),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	// Serve the supervised liveness probe before contacting gc. Publishing
+	// remains gated until the registration handshake has completed.
+	internalListener, err := bindInternalListener(stopCtx, cfg.internalListen, cfg.serviceSocket, waitLimit, listenerRetryInterval)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			log.Print("shutting down while waiting for internal listener")
+			return
+		}
+		log.Fatalf("internal listener startup: %v", err)
+	}
+	defer internalListener.Close()
+	defer internalSrv.Close()
+	errCh := make(chan error, 2)
+	go func() {
+		log.Printf("internal listener serving on %s (gc publish only)", internalListener.Addr())
+		errCh <- internalSrv.Serve(internalListener)
+	}()
+
 	if cfg.registerOnStart {
-		if err := registerAdapter(cfg); err != nil {
+		if err := waitForRegistration(stopCtx, cfg, cfg.registerWaitTimeout, registrationRetryInterval, registrationLogInterval); err != nil {
+			if errors.Is(err, context.Canceled) {
+				log.Print("shutting down while waiting for gc registration")
+				return
+			}
 			log.Fatalf("register adapter: %v", err)
 		}
-		mode := "LOCALHOST ONLY"
-		if cfg.serviceSocket != "" {
-			mode = "via gc /svc proxy"
-		}
-		log.Printf("registered with gc as provider=%s account=%s callback=%s/publish (%s)",
-			cfg.provider, cfg.accountID, cfg.internalCallbackURL, mode)
 	}
+	readiness.registered.Store(true)
 
-	janitorCtx, janitorCancel := context.WithCancel(context.Background())
+	janitorCtx, janitorCancel := context.WithCancel(stopCtx)
 	defer janitorCancel()
 	go runInboundFileJanitor(janitorCtx, cfg)
 	go runDispatchDropSummary(janitorCtx, dispatchDropSummaryInterval, cfg.dispatchConcurrency)
@@ -1450,25 +1471,8 @@ func run(waitLimit time.Duration) {
 		}()
 	}
 
-	// gc must be able to probe the replacement's internal socket while
-	// the previous instance still owns the public port.
-	stopCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stopSignals()
-	internalListener, err := bindInternalListener(stopCtx, cfg.internalListen, cfg.serviceSocket, waitLimit, listenerRetryInterval)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			log.Print("shutting down while waiting for internal listener")
-			return
-		}
-		log.Fatalf("internal listener startup: %v", err)
-	}
-	defer internalListener.Close()
-
-	errCh := make(chan error, 2)
-	go func() {
-		log.Printf("internal listener serving on %s (gc publish only)", internalListener.Addr())
-		errCh <- internalSrv.Serve(internalListener)
-	}()
+	// Public HTTP and Socket Mode start only after registration. Legacy
+	// dispatch acknowledges before its asynchronous gc write finishes.
 	go func() {
 		ctx, cancel := context.WithTimeout(stopCtx, waitLimit)
 		defer cancel()
@@ -1482,7 +1486,7 @@ func run(waitLimit time.Duration) {
 			errCh <- stopCtx.Err()
 			return
 		}
-		publicBound.Store(true)
+		readiness.publicBound.Store(true)
 		log.Printf("public listener serving on %s (Slack events)", cfg.publicListen)
 		errCh <- publicSrv.Serve(listener)
 	}()
@@ -1551,6 +1555,10 @@ func listenUDS(path string) (net.Listener, error) {
 }
 
 func registerAdapter(cfg config) error {
+	return registerAdapterContext(context.Background(), cfg)
+}
+
+func registerAdapterContext(ctx context.Context, cfg config) error {
 	body, _ := json.Marshal(adapterRegisterRequest{
 		Provider:    cfg.provider,
 		AccountID:   cfg.accountID,
@@ -1586,20 +1594,24 @@ func registerAdapter(cfg config) error {
 	// per-call escape keeps the wire format correct regardless and matches
 	// the dispatch paths that cby-set-c hardened. gc-cby.28.
 	target := fmt.Sprintf("%s/v0/city/%s/extmsg/adapters", cfg.gcAPIBase, url.PathEscape(cfg.cityName))
-	req, err := http.NewRequest(http.MethodPost, target, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-GC-Request", "gc-slack-adapter")
-	resp, err := http.DefaultClient.Do(req)
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("register failed: %s — %s", resp.Status, string(respBody))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return fmt.Errorf("read registration response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &registrationError{status: resp.Status, code: resp.StatusCode, body: string(respBody)}
 	}
 	return nil
 }

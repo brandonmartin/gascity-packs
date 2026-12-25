@@ -398,6 +398,41 @@ When `GC_SERVICE_SOCKET` is set, the adapter:
 - still serves `/healthz` on the UDS so the controller's `health_path`
   probe succeeds.
 
+### Starting while gc is starting
+
+The internal listener opens before adapter registration. Registration retries
+every 2.5 seconds for up to `REGISTER_WAIT_TIMEOUT` (default `10m`) when gc
+returns 503 `city_starting`, 404 `city-not-found` (including the older
+`not_found: city not found or not running` response), or refuses the connection.
+Other errors, including authentication failures and unrelated 404s, fail at
+once. The limit covers HTTP requests and waits together; expiry exits with the
+last response. SIGTERM interrupts both a wait and an in-flight request.
+Logs announce the wait once, report progress once per minute, and record
+successful registration once.
+
+`/healthz` is a **liveness** probe: HTTP 200 with `registered=waiting` or
+`registered=yes`, and `public_listener=waiting` or `public_listener=bound`.
+gc's `proxy_process` startup probe reads only the status code and requires a
+successful probe within five seconds. Keeping this endpoint live lets gc finish
+starting without repeatedly killing the waiting adapter. Consequently the
+service list's `ready` state alone does not prove Slack intake is ready.
+
+Smoke tests should also check `/readyz`, available on the same internal socket
+or via gc's `/svc/slack/readyz` proxy. It returns 503 with a short reason until
+registration succeeds and the public port is bound, then 200. With Socket Mode
+configured, its body also reports `socket=connecting` or `socket=connected`;
+the socket state is informational and does not gate readiness. gc-swap needs
+this stronger probe in addition to the service state. A skipped registration
+(`REGISTER_ON_START=false`, for diagnostics) counts as complete.
+
+Until registration succeeds, the public listener and Socket Mode do not open.
+Slack retains unconfirmed events for redelivery; the adapter cannot acknowledge
+them during this startup gap. This matters because the existing legacy event
+handler acknowledges before dispatching asynchronously to gc: accepting an
+event during startup could otherwise acknowledge a later rejected write.
+Internal operations, including `/publish`, `/publish-file` and `/react`, return
+503 with `Retry-After: 3` while waiting and perform no Slack write.
+
 ### Adapter env contract
 
 The full adapter env contract — what the binary at
@@ -425,6 +460,7 @@ package docstring at the top of that file. Summary:
 | `GC_API_BASE_URL`              | `http://127.0.0.1:9443`                          | Base URL for gc's HTTP API.                                                     |
 | `ADAPTER_PROVIDER`             | `slack`                                          | Provider name in conversation refs + adapter registration.                      |
 | `REGISTER_ON_START`            | `true`                                           | Set `false` to skip `/extmsg/adapters` registration (tests, diagnostics).       |
+| `REGISTER_WAIT_TIMEOUT`        | `10m`                                            | Positive Go duration bounding startup registration requests and retries.     |
 | `HANDLE_PREFIX`                | `@`                                              | Leading address token for keyword routing. Empty disables routing.              |
 | `IDENTITY_STORE_PATH`          | `/tmp/gc-slack-adapter/identities.json`          | JSON file backing the per-session `chat:write.customize` identity registry.    |
 | `HANDLE_ALIAS_STORE_PATH`      | `/tmp/gc-slack-adapter/handle-aliases.json`      | JSON file backing the cross-channel handle → session-id alias registry.        |

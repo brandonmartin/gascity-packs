@@ -20,11 +20,14 @@ func TestAdapterProcessHelper(t *testing.T) {
 	if os.Getenv("TEST_ADAPTER_CHILD") != "1" {
 		return
 	}
+	if base := os.Getenv("TEST_SLACK_BASE_URL"); base != "" {
+		slackAPIBase = base
+	}
 	run(1200 * time.Millisecond)
 	os.Exit(0)
 }
 
-func startAdapter(t *testing.T, addr string) (*exec.Cmd, string, <-chan error) {
+func startAdapter(t *testing.T, addr string, overrides ...string) (*exec.Cmd, string, <-chan error) {
 	t.Helper()
 	dir := t.TempDir()
 	socket := filepath.Join(dir, "adapter.sock")
@@ -35,6 +38,16 @@ func startAdapter(t *testing.T, addr string) (*exec.Cmd, string, <-chan error) {
 		"GC_API_BASE_URL=http://127.0.0.1:1", "SLACK_WORKSPACE_ID=TTEST", "SLACK_BOT_TOKEN=test-token",
 		"IDENTITY_STORE_PATH=" + filepath.Join(dir, "identities.json"), "HANDLE_ALIAS_STORE_PATH=" + filepath.Join(dir, "aliases.json"),
 		"INBOUND_FILE_STORE=" + filepath.Join(dir, "inbound"),
+	}
+	for _, override := range overrides {
+		key, _, _ := strings.Cut(override, "=")
+		for i := 0; i < len(cmd.Env); i++ {
+			if strings.HasPrefix(cmd.Env[i], key+"=") {
+				cmd.Env = append(cmd.Env[:i], cmd.Env[i+1:]...)
+				break
+			}
+		}
+		cmd.Env = append(cmd.Env, override)
 	}
 	logFile, err := os.Create(filepath.Join(dir, "adapter.log"))
 	if err != nil {
